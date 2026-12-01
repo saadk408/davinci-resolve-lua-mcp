@@ -31,11 +31,19 @@
         "RLB_AUTO_INSTALL": "${user_config.auto_install_bridge}",
         "RLB_STATE_DIR": "${user_config.state_dir}",
         "RLB_DEFAULT_TIMEOUT_S": "${user_config.default_timeout_s}",
+        "RLB_METADATA_TRANSPORT": "${user_config.metadata_transport}",
         "RLB_PREFS_DIR": "${user_config.prefs_dir}"
       }
     }
   },
   "user_config": {
+    "metadata_transport": {
+      "type": "boolean",
+      "title": "Use the Resolve Free 21.2 metadata transport",
+      "description": "For builds missing loadfile or SavePrefs. The bridge creates a Media Pool bin and a small still to exchange replies with the local server.",
+      "default": false,
+      "required": false
+    },
     "scripts_dir": {
       "type": "directory",
       "title": "Resolve user scripts folder",

@@ -564,3 +564,39 @@ test('status(): a bridge that spells the same state dir the Windows way matches 
     await dirs.cleanup();
   }
 });
+
+test('Resolve 21.2 reads a UTF-16 metadata reply for the current request and session', async () => {
+  const dirs = await makeTempDirs();
+  const client = new BridgeClient({
+    stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 8,
+    metadataTransport: true, pollMs: 5,
+  });
+  const session = 'test-21-2';
+  const csv = (record: string) => Buffer.from('\ufeffFile Name,Comments\r\nToken.png,RLB|' + record + '|END\r\n', 'utf16le');
+  try {
+    await fsp.writeFile(path.join(dirs.stateDir, 'session.csv'), csv(hex(JSON.stringify({ session, state: 'running' }))));
+    const requestPath = path.join(dirs.stateDir, REQUEST_FILE);
+    const replyPath = path.join(dirs.stateDir, 'reply.csv');
+    const answer = client.run('return "café"', 3000);
+    await Promise.all([answer, (async () => {
+      await waitFor(() => exists(requestPath));
+      const body = await fsp.readFile(requestPath, 'utf8');
+      assert.match(body, /SetData\("ResolveLuaBridgeCompatRequest"/);
+      assert.match(body, /session = "test-21-2"/);
+      const id = /id = "([a-f0-9]+)"/.exec(body)?.[1];
+      assert.ok(id);
+      const record = (sid: string) => id + ':' + hex(JSON.stringify({
+        v: 1, id, session: sid, op: 'run', bridge: 'test', ok: true, result: sid,
+      }));
+      await fsp.writeFile(replyPath, csv(record('old-session')));
+      await sleep(30);
+      assert.ok(await exists(requestPath));
+      await fsp.writeFile(replyPath, csv(record(session)));
+    })()]);
+    assert.equal((await answer).result, session);
+    assert.equal(await exists(requestPath), false);
+  } finally {
+    client.releaseLockSync();
+    await dirs.cleanup();
+  }
+});

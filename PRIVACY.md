@@ -47,3 +47,7 @@ Questions about this policy: [open an issue](https://github.com/saadk408/davinci
 ## Changes
 
 This policy lives in the repository, and its git history is the record of changes. The extension's manifest links this file on the `main` branch.
+
+## Resolve 21.2 metadata transport
+
+When enabled, this mode keeps its last reply and session record in reply.csv and session.csv in the state directory. Resolve temporarily writes each record to the Comments field of a dedicated still in the project's **Resolve MCP Transport** bin. The project may retain metadata in backups or history. To remove this local data, stop the bridge, delete its bin, and remove the state directory.

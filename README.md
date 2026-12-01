@@ -11,6 +11,12 @@ DaVinci Resolve 21.1 moved Python scripting and the external scripting API to th
 > [!NOTE]
 > Nothing here unlocks Studio features: the bridge uses the free edition's own Lua scripting API. Studio 21.1 users already have Blackmagic's native MCP server.
 
+## Resolve Free 21.2 on macOS
+
+In the extension settings, enable **Use the Resolve Free 21.2 metadata transport**. For a manually configured MCP server, set `RLB_METADATA_TRANSPORT=true` instead. Restart the server, open the intended Resolve project, and run **Workspace → Scripts → resolve_mcp_bridge**. This mode has been tested on macOS with Resolve Free 21.2.0.6.
+
+The bridge imports a 16 × 16 still into a **Resolve MCP Transport** Media Pool bin. Keep the bin and still while using the bridge. Replies are capped at 8 KiB and are exported to the private state directory. To remove the transport after stopping the bridge, delete its bin and the state files.
+
 ## Features
 
 - **15 purpose-built tools**: project overview, project and timeline lists, Media Pool clips, timeline items, markers, timeline and project switching, rendering with status polling, and a search over Blackmagic's shipped scripting reference.

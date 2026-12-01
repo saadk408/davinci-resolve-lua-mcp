@@ -515,3 +515,9 @@ file.
   bundle-ignored) that spawns `server/index.js` with `StdioClientTransport` and calls tools, as
   `scripts/smoke.mjs` does; a stat loop on `Fusion.prefs` around a call counts the bridge's saves.
   Never send mutating Lua to a real project.
+
+## Resolve 21.2 metadata transport
+
+The server setting `RLB_METADATA_TRANSPORT=true` provisions the token PNG and reads session.csv and reply.csv. When loadfile or SavePrefs is missing, Lua loads the published request slot with RunScript and reads the request through Fusion application data. A dedicated Media Pool still carries the session record and each response through ExportMetadata. Resolve 21.2.0.6 on macOS exports UTF-16LE CSV with a BOM. Replies include an end marker so a partial export can be polled again.
+
+The token-clip technique is adapted from [resolve-creative-editor-mcp](https://github.com/Anujpal-15th/resolve-creative-editor-mcp).
