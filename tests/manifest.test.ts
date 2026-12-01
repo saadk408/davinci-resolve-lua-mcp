@@ -46,9 +46,10 @@ test('manifest.json tools equal tools/list and the versions agree', async () => 
     RLB_AUTO_INSTALL: '${user_config.auto_install_bridge}',
     RLB_STATE_DIR: '${user_config.state_dir}',
     RLB_DEFAULT_TIMEOUT_S: '${user_config.default_timeout_s}',
+    RLB_METADATA_TRANSPORT: '${user_config.metadata_transport}',
     RLB_PREFS_DIR: '${user_config.prefs_dir}',
   });
-  assert.deepEqual(Object.keys(manifest.user_config).sort(), ['auto_install_bridge', 'default_timeout_s', 'prefs_dir', 'scripts_dir', 'state_dir']);
+  assert.deepEqual(Object.keys(manifest.user_config).sort(), ['auto_install_bridge', 'default_timeout_s', 'metadata_transport', 'prefs_dir', 'scripts_dir', 'state_dir']);
   // MCPB has no per-platform user_config defaults: the two Resolve folders have none (an empty picker
   // arrives as "", which the server treats as unset and replaces with the platform default); the
   // state dir default is valid on both platforms. One bundle serves both, so no platform_overrides.

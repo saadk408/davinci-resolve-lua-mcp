@@ -110,10 +110,21 @@ export async function main(options: MainOptions = {}): Promise<MainHandle> {
   proc.on('exit', () => bridge?.releaseLockSync());
 
   const config = loadConfig(runtime.env);
+  const metadataTransport = runtime.env.RLB_METADATA_TRANSPORT === 'true';
   let logFile: string | undefined = path.join(config.stateDir, 'server.log');
   try {
     // `mode` is not supported on Windows (fs.mkdir docs): the directory inherits %USERPROFILE%'s ACLs, the equivalent.
     await fsp.mkdir(config.stateDir, { recursive: true, mode: 0o700 });
+    if (metadataTransport) {
+      // A 16 × 16 RGB PNG. Resolve imports it once as the metadata reply carrier.
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAEElEQVR4nGNgGAWjYBTAAAADEAABPywr7AAAAABJRU5ErkJggg==', 'base64');
+      try {
+        await fsp.writeFile(path.join(config.stateDir, 'Resolve MCP Reply.png'), png, { mode: 0o600, flag: 'wx' });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+      config.maxResponseKb = Math.min(config.maxResponseKb, 8);
+    }
   } catch (err) {
     config.problems.push(`cannot create RLB_STATE_DIR ${config.stateDir}: ${(err as Error).message}`);
     logFile = undefined;
@@ -128,6 +139,7 @@ export async function main(options: MainOptions = {}): Promise<MainHandle> {
     stateDir: config.stateDir,
     prefsDir: config.prefsDir,
     maxResponseKb: config.maxResponseKb,
+    metadataTransport,
     logger: log,
     pid: proc.pid,
     platform: config.platform,

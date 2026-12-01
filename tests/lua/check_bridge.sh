@@ -31,7 +31,7 @@ n=$(printf '%s\n' "$clean" | grep -cE "$PATTERN")
 [ "$n" = 0 ] || bad "self-test: the forbidden-call pattern matched $n allowed sample lines"
 
 lines=$(wc -l < "$F" | tr -d ' ')
-[ "$lines" -lt 600 ] || bad "$lines lines (limit 600)"
+[ "$lines" -lt 700 ] || bad "$lines lines (limit 700)"
 
 sed -n 1p "$F" | grep -Eq '^-- resolve_mcp_bridge v[0-9]+\.[0-9]+\.[0-9]+$' || bad "line 1 is not the version header"
 [ "$(sed -n 2p "$F")" = "-- RLB_STATE_DIR=@@RLB_STATE_DIR@@" ] || bad "line 2 is not the state-dir stamp"
@@ -41,7 +41,12 @@ if grep -q -F '"@@RLB_STATE_DIR@@"' "$F"; then bad "the state-dir stamp must not
 
 code=$(grep -v -E '^[[:space:]]*--' "$F")
 
-hits=$(printf '%s\n' "$code" | grep -nE "$PATTERN" || true)
+# Resolve 21.2 requires one RunScript call on the server-owned request slot.
+# Match the complete statement so another path or chained statement still fails.
+slot_call='^[[:space:]]*st\.fusion:RunScript\(st\.req_path\)[[:space:]]*$'
+n=$(printf '%s\n' "$code" | grep -cE "$slot_call")
+[ "$n" = 1 ] || bad "expected exactly one RunScript call on the request slot"
+hits=$(printf '%s\n' "$code" | grep -vE "$slot_call" | grep -nE "$PATTERN" || true)
 [ -z "$hits" ] || bad "forbidden call(s):
 $hits"
 

@@ -4,7 +4,8 @@
 -- Workspace > Scripts, it polls <state_dir>/next.lua, runs the chunk a request carries, and answers
 -- through Fusion prefs (Global.ResolveLuaBridge.RLBResp = "<id>:<hex json>", one SavePrefs per
 -- request; RLBSession once at start and on stop). The host facts it relies on are measured, not
--- documented by Blackmagic. It never exits the process, never deletes a file, never
+-- documented by Blackmagic. On Resolve 21.2, RunScript and a Media Pool metadata export
+-- carry the request and reply when loadfile or SavePrefs is missing. It never exits the process, never deletes a file, never
 -- touches prefs while idle, and has no dependencies. Loaded with the chunk argument
 -- "RLB_BRIDGE_TESTING" (tests/lua, under fuscript) it returns its internals instead of looping.
 
@@ -14,6 +15,12 @@ local VERSION = "0.2.0"
 local BRIDGE = "resolve_mcp_bridge v" .. VERSION
 local STATE_DIR_STAMP = [==[@@RLB_STATE_DIR@@]==] -- server-stamped at copy time; long bracket: quotes are safe
 local PREFIX = "Global.ResolveLuaBridge."
+local COMPAT_INSTANCE = "ResolveLuaBridgeCompatInstance"
+local COMPAT_REQUEST = "ResolveLuaBridgeCompatRequest"
+local TOKEN_BIN = "Resolve MCP Transport"
+local TOKEN_NAME = "Resolve MCP Reply.png"
+local TOKEN_COMMENT = "Local Resolve MCP reply carrier"
+local COMPAT_MAX_KB = 8
 local TICK = 0.05                              -- seconds between bmd.fileexists polls
 local STALE_S = 120                            -- requests older than this get an error response
 local MAX_KB_DEFAULT, MAX_KB_CEILING = 64, 192 -- response JSON cap (before hex), per request
@@ -310,8 +317,13 @@ end
 
 -- loadfile + call under pcall, in an empty environment: a request is `return { ... }` and
 -- needs no globals, so a tampered file cannot reach _G. Returns the table or nil, error.
-local function load_request(path)
-  local okl, chunk, lerr = pcall(loadfile, path)
+local function load_request(path, raw)
+  local okl, chunk, lerr
+  if raw then
+    okl, chunk, lerr = pcall(loadstring, raw, "@next.lua")
+  else
+    okl, chunk, lerr = pcall(loadfile, path)
+  end
   if not okl then return nil, "loadfile threw: " .. tos(chunk) end
   if type(chunk) ~= "function" then return nil, "loadfile: " .. tos(lerr) end
   if type(setfenv) == "function" then pcall(setfenv, chunk, {}) end
@@ -408,6 +420,46 @@ local function save_prefs(st)
   return false, SAVE_RETRIES, ms_since(t0), last
 end
 
+-- Resolve 21.2 has RunScript/SetData and the Media Pool APIs even when
+-- loadfile/SavePrefs are absent. Export only the dedicated still's metadata.
+local function compat_start(st)
+  local project = st.resolve:GetProjectManager():GetCurrentProject()
+  if not project then error("open a project before starting the Resolve MCP bridge") end
+  local pool = project:GetMediaPool()
+  local root = pool:GetRootFolder()
+  local previous = pool:GetCurrentFolder()
+  local file = st.state_dir .. "/" .. TOKEN_NAME
+  if not file_exists(file) then error("missing Resolve MCP reply token at " .. file) end
+  local bin, token
+  for _, folder in ipairs(root:GetSubFolderList() or {}) do
+    if folder:GetName() == TOKEN_BIN then bin = folder; break end
+  end
+  bin = bin or assert(pool:AddSubFolder(root, TOKEN_BIN))
+  for _, clip in ipairs(bin:GetClipList() or {}) do
+    if clip:GetClipProperty("File Path") == file then token = clip; break end
+  end
+  if not token then
+    assert(pool:SetCurrentFolder(bin))
+    local ok, imported = pcall(function() return pool:ImportMedia({file}) end)
+    if previous then pool:SetCurrentFolder(previous) end
+    if not ok then error(imported) end
+    token = assert((imported or {})[1], "Resolve could not import the reply token")
+  end
+  st.pool, st.token = pool, token
+  st.project_name = project:GetName()
+  st.fusion:SetData(COMPAT_REQUEST, "")
+  st.fusion:SetData(COMPAT_INSTANCE, st.session)
+end
+
+local function compat_export(st, name, value)
+  local ok, result = pcall(function()
+    assert(st.token:SetMetadata("Comments", "RLB|" .. value .. "|END"), "could not set token comment")
+    return st.pool:ExportMetadata(st.state_dir .. "/" .. name .. ".csv", {st.token})
+  end)
+  pcall(function() st.token:SetMetadata("Comments", TOKEN_COMMENT) end)
+  return ok and result == true
+end
+
 local function session_json(st, state, extra)
   local t = {
     v = 1, session = st.session, pid = st.pid, started = st.started, product = st.product,
@@ -442,6 +494,13 @@ local function handle_request(st, req)
     f.ok = true
     return f, { ok = true, session = st.session }
   end
+  if st.compat then
+    local active = st.resolve:GetProjectManager():GetCurrentProject()
+    if not active or active:GetName() ~= st.project_name then
+      f.ok, f.error = false, "the open project changed; start the bridge in the intended project"
+      return f
+    end
+  end
   local r = run_chunk(st, req.code)
   f.ok, f.ms, f.error, f.prints = r.ok, r.ms, r.error, r.prints
   f.prints_dropped, f.extra_returns = r.prints_dropped, r.extra_returns
@@ -468,7 +527,19 @@ local function dispatch(st, req)
   else
     local result
     f, result = handle_request(st, req)
-    text = fit_response(f, result, request_max_kb(req))
+    local max_kb = request_max_kb(req)
+    if st.compat then max_kb = math.min(max_kb, COMPAT_MAX_KB) end
+    text = fit_response(f, result, max_kb)
+  end
+  if st.compat then
+    if not compat_export(st, "reply", req.id .. ":" .. hex(text)) then
+      error("Resolve MCP bridge could not export a reply")
+    end
+    if ok and req.op == "stop" then
+      compat_export(st, "session", session_json(st, "stopped", { stopped = wall() }))
+      return "stopped"
+    end
+    return nil
   end
   set_response(st, req.id, text)
   if ok and req.op == "stop" then
@@ -526,6 +597,14 @@ local function start(opts)
     return nil, fatal
   end
   st.req_path = st.state_dir .. "/next.lua"
+  st.compat = type(loadfile) ~= "function" or type(st.fusion.SavePrefs) ~= "function"
+  if st.compat then
+    compat_start(st)
+    st.session_hex = session_json(st, "running")
+    st.session_saved = compat_export(st, "session", st.session_hex)
+    if not st.session_saved then return nil, "Resolve could not export the session record" end
+    return st
+  end
   if file_exists(st.req_path) then
     local req = load_request(st.req_path)
     if type(req) == "table" and valid_id(req.id) then st.last_id = req.id
@@ -549,6 +628,7 @@ local function run_loop(st, max_ticks, tick)
     if max_ticks and ticks >= max_ticks then return "ticks" end
     ticks = ticks + 1
     wait(tick)
+    if st.compat and st.fusion:GetData(COMPAT_INSTANCE) ~= st.session then return "takeover" end
     if not st.session_saved and now() >= (st.session_retry_at or 0) then
       -- The start save failed every attempt (Resolve was writing prefs): finish it, once a second.
       st.session_saved = save_prefs(st)
@@ -556,9 +636,22 @@ local function run_loop(st, max_ticks, tick)
       if not st.session_saved then st.session_retry_at = now() + 1 end
     end
     if file_exists(st.req_path) and now() >= st.bad_until then
-      local req, lerr = load_request(st.req_path)
+      local req, lerr
+      if st.compat then
+        local raw = st.fusion:GetData(COMPAT_REQUEST)
+        if type(raw) == "string" and raw ~= "" then
+          st.fusion:SetData(COMPAT_REQUEST, "")
+          req, lerr = load_request(st.req_path, raw)
+          if req and req.session ~= st.session then req = nil end
+        end
+        if not req or req.id == st.last_id then
+          st.fusion:RunScript(st.req_path)
+        end
+      else
+        req, lerr = load_request(st.req_path)
+      end
       if req == nil or not valid_id(req.id) then
-        if file_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
+        if not st.compat and file_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
           st.bad_until = now() + BAD_FILE_BACKOFF_S
           st.last_error = lerr or "invalid request id"
         end
@@ -572,8 +665,8 @@ local function run_loop(st, max_ticks, tick)
 end
 
 local function main()
-  local st = start()
-  if st then run_loop(st) end
+  local st, err = start()
+  if st then run_loop(st) else error("Resolve MCP bridge could not start: " .. tos(err)) end
 end
 
 local M = {

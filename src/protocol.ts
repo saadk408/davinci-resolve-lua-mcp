@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import type { Logger } from './log.js';
 import { silentLogger } from './log.js';
-import { formatRequest, SESSION_RE, type RequestOp } from './lua.js';
+import { formatRequest, luaLongBracket, SESSION_RE, type RequestOp } from './lua.js';
 import {
   extractResp,
   extractSessionHex,
@@ -119,6 +119,7 @@ export interface BridgeClientOptions {
   stateDir: string;
   prefsDir: string;
   maxResponseKb: number;
+  metadataTransport?: boolean;
   logger?: Logger | undefined;
   /** Poll interval for the prefs file (default 25 ms). */
   pollMs?: number | undefined;
@@ -240,6 +241,7 @@ export class BridgeClient implements Bridge {
   readonly requestPath: string;
   private readonly tmpPath: string;
   private readonly maxResponseKb: number;
+  private readonly metadataTransport: boolean;
   private readonly log: Logger;
   private readonly pollMs: number;
   private readonly pingTimeoutMs: number;
@@ -262,6 +264,7 @@ export class BridgeClient implements Bridge {
     this.requestPath = path.join(opts.stateDir, REQUEST_FILE);
     this.tmpPath = path.join(opts.stateDir, REQUEST_TMP_FILE);
     this.maxResponseKb = opts.maxResponseKb;
+    this.metadataTransport = opts.metadataTransport ?? false;
     this.log = opts.logger ?? silentLogger;
     this.pollMs = opts.pollMs ?? 25;
     this.pingTimeoutMs = opts.pingTimeoutMs ?? 2000;
@@ -511,7 +514,16 @@ export class BridgeClient implements Bridge {
 
   // ---- session ------------------------------------------------------------------------------
 
-  private async locatePrefs(): Promise<{ path: string; mtimeMs: number }> {
+  private async locateSessionFile(): Promise<{ path: string; mtimeMs: number }> {
+    if (this.metadataTransport) {
+      const file = path.join(this.stateDir, 'session.csv');
+      try {
+        return { path: file, mtimeMs: (await fsp.stat(file)).mtimeMs };
+      } catch (err) {
+        if (errnoCode(err) !== 'ENOENT') throw err;
+        throw new BridgeError('never_started', 'Resolve has not exported a bridge session', START_INSTRUCTION);
+      }
+    }
     const found = await findPrefsFile(this.prefsDir);
     if (!found) {
       throw new BridgeError(
@@ -526,14 +538,16 @@ export class BridgeClient implements Bridge {
 
   /** Parse RLBSession out of the prefs text; undefined when the bridge never wrote one. */
   private readSession(text: string): Session | undefined {
-    const hex = extractSessionHex(text);
+    const hex = this.metadataTransport
+      ? /(?:^|,)["]?RLB\|([0-9a-f]+)\|END["]?(?=,|\r?$)/m.exec(text)?.[1]
+      : extractSessionHex(text);
     if (hex === undefined || hex === '') return undefined;
     try {
       return parseSession(hex);
     } catch (err) {
       throw new BridgeError(
         'bridge_error',
-        `RLBSession in Fusion.prefs is unreadable (${(err as Error).message})`,
+        `the bridge session is unreadable (${(err as Error).message})`,
         START_INSTRUCTION,
       );
     }
@@ -640,8 +654,9 @@ export class BridgeClient implements Bridge {
 
   /** The request/response exchange proper; the caller holds the lock and releases it afterwards. */
   private async exchange(op: RequestOp, opts: RequestOptions, entry: number, report: BridgeRequestReport): Promise<Envelope> {
-    const prefs = await this.locatePrefs();
-    const text = await this.readText(prefs.path);
+    const sessionFile = await this.locateSessionFile();
+    const text = await this.readText(sessionFile.path);
+    const responsePath = this.metadataTransport ? path.join(this.stateDir, 'reply.csv') : sessionFile.path;
     // Read fresh every time: a stale session id sent to a live bridge makes that bridge exit.
     const session = this.requireRunning(this.readSession(text), op);
 
@@ -649,20 +664,23 @@ export class BridgeClient implements Bridge {
     // baseline taken afterwards, which would hide the response until an unrelated save.
     let last: PollKey | undefined;
     try {
-      last = pollKey(await fsp.stat(prefs.path));
+      last = pollKey(await fsp.stat(responsePath));
     } catch {
       last = undefined;
     }
 
     const id = randomUUID().replace(/-/g, '');
-    const body = formatRequest({
+    const request = formatRequest({
       id,
-      session: op === 'run' ? session.session : '*',
+      session: this.metadataTransport || op === 'run' ? session.session : '*',
       op,
       ts: Math.floor(this.now() / 1000),
       maxKb: this.maxResponseKb,
       code: opts.code,
     });
+    const body = this.metadataTransport
+      ? `local f = fusion or fu or resolve:Fusion()\nf:SetData("ResolveLuaBridgeCompatRequest", ${luaLongBracket(request)})\n`
+      : request;
     try {
       await fsp.writeFile(this.tmpPath, body, 'utf8');
       // A leftover next.lua the bridge has open makes the rename-over fail on Windows for a few ms.
@@ -690,7 +708,7 @@ export class BridgeClient implements Bridge {
         report.polls = polls;
         let st: fs.Stats | undefined;
         try {
-          st = await fsp.stat(prefs.path);
+          st = await fsp.stat(responsePath);
         } catch {
           st = undefined; // mid-rename; try again next tick
         }
@@ -698,7 +716,13 @@ export class BridgeClient implements Bridge {
         const changed = key !== undefined && !sameKey(last, key);
         if (changed || polls % FORCED_READ_EVERY === 0) {
           if (key) last = key;
-          const resp = extractResp(await this.readText(prefs.path));
+          const replyText = await this.readText(responsePath);
+          const csv = this.metadataTransport
+            ? /(?:^|,)["]?RLB\|([a-zA-Z0-9_-]{1,64}):([0-9a-f]+)\|END["]?(?=,|\r?$)/m.exec(replyText)
+            : undefined;
+          const resp = this.metadataTransport
+            ? (csv && csv[1] && csv[2] ? { id: csv[1], hex: csv[2] } : undefined)
+            : extractResp(replyText);
           if (resp && resp.id === id) {
             let env: Envelope;
             try {
@@ -711,11 +735,13 @@ export class BridgeClient implements Bridge {
                 { id },
               );
             }
-            if (env.session !== session.session && env.session !== '') {
+            if (env.session !== session.session && (this.metadataTransport || env.session !== '')) {
               this.log.warn('response session differs from the request session', { id, sent: session.session, got: env.session });
             }
-            this.log.debug('response received', { id, op, ok: env.ok, ms: this.now() - started });
-            return env;
+            if (!this.metadataTransport || env.session === session.session) {
+              this.log.debug('response received', { id, op, ok: env.ok, ms: this.now() - started });
+              return env;
+            }
           }
         }
         if (this.now() >= deadline) {
@@ -742,12 +768,17 @@ export class BridgeClient implements Bridge {
 
   private async readText(p: string): Promise<string> {
     try {
-      return await fsp.readFile(p, 'utf8');
+      if (!this.metadataTransport) return await fsp.readFile(p, 'utf8');
+      const bytes = await fsp.readFile(p);
+      return bytes[0] === 0xff && bytes[1] === 0xfe
+        ? bytes.subarray(2).toString('utf16le')
+        : bytes.toString('utf8');
     } catch (err) {
+      if (this.metadataTransport && errnoCode(err) === 'ENOENT') return '';
       throw new BridgeError(
         'io_error',
         `cannot read ${p} (${(err as Error).message})`,
-        'check the file permissions of Fusion.prefs',
+        'check that the bridge response file is readable',
       );
     }
   }
@@ -759,10 +790,12 @@ export class BridgeClient implements Bridge {
     const out: BridgeStatus = { alive: false, lock: this.lock, state_dir: this.stateDir };
     try {
       out.lock = await this.inspectLock();
-      const prefs = await this.locatePrefs();
-      out.prefs_file = prefs.path;
-      out.prefs_mtime = new Date(prefs.mtimeMs).toISOString();
-      const text = await this.readText(prefs.path);
+      const file = await this.locateSessionFile();
+      if (!this.metadataTransport) {
+        out.prefs_file = file.path;
+        out.prefs_mtime = new Date(file.mtimeMs).toISOString();
+      }
+      const text = await this.readText(file.path);
       const session = this.readSession(text);
       if (session) {
         out.session = session;
