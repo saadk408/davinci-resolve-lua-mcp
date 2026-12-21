@@ -29,7 +29,7 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
 
 test('every tool call leaves stdout untouched, with and without a bridge, and logs go to the file', async () => {
   const dirs = await makeTempDirs();
-  const fake = await startFakeBridge({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, responder: () => ({ ok: true, result: { ok: true, stopped: true, session: 's' }, prints: [] }) });
+  const fake = await startFakeBridge({ stateDir: dirs.stateDir, responder: () => ({ ok: true, result: { ok: true, stopped: true, session: 's' }, prints: [] }) });
   const writes: string[] = [];
   const original = process.stdout.write.bind(process.stdout);
   process.stdout.write = ((chunk: string | Uint8Array) => {
@@ -38,9 +38,9 @@ test('every tool call leaves stdout untouched, with and without a bridge, and lo
   }) as typeof process.stdout.write;
   const logFile = path.join(dirs.stateDir, 'server.log');
   try {
-    const config = loadConfig({ RLB_STATE_DIR: dirs.stateDir, RLB_PREFS_DIR: dirs.prefsDir, RLB_DOCS_DIR: dirs.docsDir, RLB_SCRIPTS_DIR: dirs.scriptsDir }, dirs.root);
+    const config = loadConfig({ RLB_STATE_DIR: dirs.stateDir, RLB_DOCS_DIR: dirs.docsDir, RLB_SCRIPTS_DIR: dirs.scriptsDir }, dirs.root);
     const logger = createLogger({ file: logFile, level: 'debug', stderr: false });
-    const bridge = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64, pollMs: 5, logger });
+    const bridge = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64, pollMs: 5, logger });
     const server = createServer({
       config,
       bridge,

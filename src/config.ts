@@ -17,7 +17,8 @@ export interface Config {
    * Request slot, lock and server.log live here (mode 0700 on POSIX; Windows inherits the profile
    * folder's ACLs). Absolute, no trailing separator; on win32 spelled with forward slashes
    * (C:/Users/x/.davinci-resolve-lua-mcp) because it is stamped into the Lua files and compared
-   * with the bridge's RLBSession.state_dir, and LuaJIT's loadfile accepts `/` on Windows.
+   * with the bridge's RLBSession.state_dir, and both LuaJIT's fopen and Resolve's own
+   * Export/ImportTimelineFromFile accept `/` on Windows.
    */
   stateDir: string;
   /** Resolve's user Utility scripts folder: the only Resolve path the server writes (native spelling). */
@@ -28,10 +29,12 @@ export interface Config {
   /** Response cap sent to the bridge as `max_kb`, 1..192. */
   maxResponseKb: number;
   logLevel: LogLevel;
-  /** Directory holding `<profile>/Fusion.prefs`; the newest profile file is used (native spelling). */
-  prefsDir: string;
   /** Blackmagic's shipped scripting docs (read-only, native spelling). */
   docsDir: string;
+  /** Resolve's system-wide LUT folder (read-only, native spelling); see defaultSystemLutDir. */
+  systemLutDir: string;
+  /** Resolve's per-user custom LUT folder (native spelling); see defaultUserLutDir. */
+  userLutDir: string;
   problems: string[];
 }
 
@@ -73,14 +76,34 @@ export function defaultScriptsDir(home: string, platform: Platform, env: NodeJS.
   return path.posix.join(home, RESOLVE_MAC, 'Fusion/Scripts/Utility');
 }
 
-export function defaultPrefsDir(home: string, platform: Platform, env: NodeJS.ProcessEnv): string {
-  if (platform === 'win32') return path.win32.join(appDataDir(env, home), ...RESOLVE_WIN, 'Fusion', 'Profiles');
-  return path.posix.join(home, RESOLVE_MAC, 'Fusion/Profiles');
-}
-
 export function defaultDocsDir(platform: Platform, env: NodeJS.ProcessEnv): string {
   if (platform === 'win32') return path.win32.join(programDataDir(env), ...RESOLVE_WIN, 'Developer', 'Scripting');
   return DEFAULT_DOCS_DIR;
+}
+
+/**
+ * Resolve's system-wide LUT folder (read-only, ships with the app). Windows: measured on this
+ * build (`%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Support\LUT`, confirmed to hold real
+ * .cube/.ilut/.olut files, the Nikon N-Log LUT among them). macOS: Blackmagic's documented
+ * location (`/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT`), not measured
+ * by this project (no Mac to check against). Never the Fusion LUTs folder (a different, Fusion-only
+ * location) or the per-user `.LUT` dot-folder (Resolve's internal compiled cache, not user-managed).
+ */
+export function defaultSystemLutDir(platform: Platform, env: NodeJS.ProcessEnv): string {
+  if (platform === 'win32') return path.win32.join(programDataDir(env), ...RESOLVE_WIN, 'LUT');
+  return '/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT';
+}
+
+/**
+ * Resolve's per-user custom LUT folder (for LUTs the user drops in themselves). Windows: a
+ * conventional path by symmetry with the measured system one and with `defaultScriptsDir`'s
+ * AppData+Support layout; not confirmed on disk (this machine has never had a custom LUT added,
+ * so the folder does not exist yet — list_luts tolerates that). macOS: Blackmagic's documented
+ * location, not measured.
+ */
+export function defaultUserLutDir(home: string, platform: Platform, env: NodeJS.ProcessEnv): string {
+  if (platform === 'win32') return path.win32.join(appDataDir(env, home), ...RESOLVE_WIN, 'LUT');
+  return path.posix.join(home, RESOLVE_MAC, 'LUT');
 }
 
 /**
@@ -124,8 +147,8 @@ export function isAsciiPath(p: string): boolean {
 
 /**
  * A `user_config` setting with no manifest `default` that the user never saved reaches the server
- * as its unfilled placeholder: Claude Desktop 2.7032.0 passed `${user_config.scripts_dir}` and
- * `${user_config.prefs_dir}` literally (measured 2026-09-24).
+ * as its unfilled placeholder: Claude Desktop 2.7032.0 passed `${user_config.scripts_dir}`
+ * literally (measured 2026-09-24).
  */
 const UNFILLED_USER_CONFIG = /^\$\{user_config\.\w+\}$/;
 
@@ -199,9 +222,10 @@ export function loadConfig(
 ): Config {
   const problems: string[] = [];
   let stateDir = readDir(env, 'RLB_STATE_DIR', defaultStateDir(home, platform), home, platform, problems);
-  // win32: the state dir is the one path that crosses into Lua. LuaJIT's fopen/loadfile and Node's
-  // fs both accept forward slashes on Windows, so the server spells it C:/Users/x/... everywhere
-  // (config, stamp, log, resolve_status) and stateDirStampProblem keeps refusing backslashes.
+  // win32: the state dir is the one path that crosses into Lua. bmd.fileexists, Export/
+  // ImportTimelineFromFile and Node's fs all accept forward slashes on Windows (loadfile is nil on
+  // this build and no longer used), so the server spells it C:/Users/x/... everywhere (config,
+  // stamp, log, resolve_status) and stateDirStampProblem keeps refusing backslashes.
   if (platform === 'win32') stateDir = stateDir.replace(/\\/g, '/');
   const stampProblem = stateDirStampProblem(stateDir);
   if (stampProblem) {
@@ -222,8 +246,9 @@ export function loadConfig(
     if (isLogLevel(rawLevel.toLowerCase())) logLevel = rawLevel.toLowerCase() as LogLevel;
     else problems.push(`RLB_LOG_LEVEL="${rawLevel}" is not one of debug, info, warn, error; using info`);
   }
-  const prefsDir = readDir(env, 'RLB_PREFS_DIR', defaultPrefsDir(home, platform, env), home, platform, problems);
   const docsDir = readDir(env, 'RLB_DOCS_DIR', defaultDocsDir(platform, env), home, platform, problems);
+  const systemLutDir = readDir(env, 'RLB_SYSTEM_LUT_DIR', defaultSystemLutDir(platform, env), home, platform, problems);
+  const userLutDir = readDir(env, 'RLB_USER_LUT_DIR', defaultUserLutDir(home, platform, env), home, platform, problems);
   return {
     platform,
     home,
@@ -233,8 +258,9 @@ export function loadConfig(
     defaultTimeoutS,
     maxResponseKb,
     logLevel,
-    prefsDir,
     docsDir,
+    systemLutDir,
+    userLutDir,
     problems,
   };
 }

@@ -15,8 +15,8 @@ interface Rig {
 
 async function rig(opts: Partial<FakeBridgeOptions> = {}, clientOpts: Partial<ConstructorParameters<typeof BridgeClient>[0]> = {}): Promise<Rig> {
   const dirs = await makeTempDirs();
-  const fake = await startFakeBridge({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, ...opts });
-  const client = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64, pollMs: 5, pingTimeoutMs: 400, ...clientOpts });
+  const fake = await startFakeBridge({ stateDir: dirs.stateDir, ...opts });
+  const client = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64, pollMs: 5, pingTimeoutMs: 400, ...clientOpts });
   return {
     dirs,
     fake,
@@ -49,7 +49,7 @@ test('happy path: run, ping and stop, with the slot cleaned up and stop leaving 
     assert.equal(r.fake.requests[0]?.session, r.fake.session, 'run carries the exact session');
     assert.ok(Math.abs((r.fake.requests[0]?.ts ?? 0) - Date.now() / 1000) < 5, 'ts is now');
     assert.equal(r.fake.requests[0]?.max_kb, 64);
-    assert.equal(await exists(path.join(r.dirs.stateDir, REQUEST_FILE)), false, 'next.lua deleted after the response');
+    assert.equal(await exists(path.join(r.dirs.stateDir, REQUEST_FILE)), false, 'next.otio deleted after the response');
 
     const ping = await r.client.ping();
     assert.equal(ping.ok, true);
@@ -119,13 +119,12 @@ test('timeout deletes the slot and names the id and both causes; a late answer i
 test('never started, stopped, error and dead-pid sessions are distinct reasons and write no request', async () => {
   const dirs = await makeTempDirs();
   try {
-    const client = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64, pollMs: 5, pingTimeoutMs: 200 });
+    const client = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64, pollMs: 5, pingTimeoutMs: 200 });
     let s = await client.status();
-    assert.equal(s.reason, 'prefs_missing');
+    assert.equal(s.reason, 'never_started');
 
-    const fake = await startFakeBridge({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, mode: 'silent' });
-    await fake.writeRaw('');
-    await fsp.writeFile(fake.prefsPath, (await fsp.readFile(fake.prefsPath, 'utf8')).replace(/RLBSession = "[^"]*"/, 'RLBSession = ""'));
+    const fake = await startFakeBridge({ stateDir: dirs.stateDir, mode: 'silent' });
+    await fake.writeRaw(undefined); // no marker at all: the normal pre-start state
     s = await client.status();
     assert.equal(s.reason, 'never_started');
     assert.match(s.detail ?? '', /never started/);
@@ -143,7 +142,7 @@ test('never started, stopped, error and dead-pid sessions are distinct reasons a
     assert.match(s.detail ?? '', /fake start failure/);
 
     fake.stop();
-    const dead = await startFakeBridge({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, pid: 2147483000, mode: 'silent' });
+    const dead = await startFakeBridge({ stateDir: dirs.stateDir, pid: 2147483000, mode: 'silent' });
     s = await client.status();
     assert.equal(s.reason, 'resolve_gone');
     assert.equal(s.pid_alive, false);
@@ -180,7 +179,7 @@ test('a response for another id is ignored until ours arrives', async () => {
   }
 });
 
-test('a half-written prefs file keeps the poller waiting for the complete one', async () => {
+test('a half-written channel file keeps the poller waiting for the complete one', async () => {
   const r = await rig({ mode: 'half_written' });
   try {
     const env = await r.client.run('return 3', 1000);
@@ -190,16 +189,31 @@ test('a half-written prefs file keeps the poller waiting for the complete one', 
   }
 });
 
-test('malformed hex and JSON for our id are bad_response errors that still free the slot', async () => {
+test('a channel file with undecodable hex or JSON is a bridge_error that still frees the slot', async () => {
+  // Session and response share one hex blob now, so garbled hex hides the id too: there is no way
+  // to tell it apart from "not my response yet", hence the retry-then-give-up bridge_error below,
+  // unlike the old per-field prefs channel where a plaintext id prefix let this be a precise
+  // bad_response for exactly our request.
   for (const mode of ['garbage_hex', 'garbage_json'] as const) {
     const r = await rig({ mode });
     try {
-      const err = await expectError(r.client.run('return 1', 500), 'bad_response');
-      assert.match(err.text, /cannot decode/);
+      const err = await expectError(r.client.run('return 1', 500), 'bridge_error');
+      assert.match(err.text, /could not be parsed/);
       assert.equal(await exists(path.join(r.dirs.stateDir, REQUEST_FILE)), false);
     } finally {
       await r.close();
     }
+  }
+});
+
+test('a well-formed channel whose envelope fails schema is a bad_response error for our id', async () => {
+  const r = await rig({ mode: 'bad_envelope' });
+  try {
+    const err = await expectError(r.client.run('return 1', 500), 'bad_response');
+    assert.match(err.text, /cannot decode/);
+    assert.equal(await exists(path.join(r.dirs.stateDir, REQUEST_FILE)), false);
+  } finally {
+    await r.close();
   }
 });
 
@@ -240,7 +254,7 @@ test('the lock: a live holder blocks, a dead holder is taken over, and racing cl
   try {
     const lockPath = path.join(dirs.stateDir, LOCK_FILE);
     await fsp.writeFile(lockPath, `${process.pid}\n`); // "another server" that is alive (our own pid)
-    const blocked = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64, pid: process.pid + 100000, isPidAlive: () => true, pingTimeoutMs: 100 });
+    const blocked = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64, pid: process.pid + 100000, isPidAlive: () => true, pingTimeoutMs: 100 });
     assert.equal(await blocked.acquireLock(), false);
     assert.equal(blocked.lock.holder_pid, process.pid);
     const t0 = Date.now();
@@ -250,20 +264,20 @@ test('the lock: a live holder blocks, a dead holder is taken over, and racing cl
     assert.match(err.text, /RLB_STATE_DIR/);
     assert.equal(err.details['waited_ms'], 50);
     const s = await blocked.status();
-    assert.equal(s.reason, 'prefs_missing', 'status looks at the prefs before it needs the lock');
+    assert.equal(s.reason, 'never_started', 'status looks at the channel before it needs the lock');
     assert.equal(s.lock.path, lockPath);
     assert.equal(s.lock.holder_pid, process.pid, 'status reports the live holder on disk');
     assert.equal(await exists(lockPath), true, 'a live holder is never removed');
 
     await fsp.writeFile(lockPath, '2147483000\n'); // dead pid
-    const taker = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64 });
+    const taker = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64 });
     assert.equal(await taker.acquireLock(), true);
     assert.equal((await fsp.readFile(lockPath, 'utf8')).trim(), String(process.pid));
     taker.releaseLockSync();
     assert.equal(await exists(lockPath), false);
 
     await fsp.writeFile(lockPath, '2147483000\n');
-    const racers = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64, pid: 900000 + i, isPidAlive: (p) => p >= 900000 && p < 1000000 }));
+    const racers = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64, pid: 900000 + i, isPidAlive: (p) => p >= 900000 && p < 1000000 }));
     const results = await Promise.all(racers.map((c) => c.acquireLock()));
     assert.equal(results.filter(Boolean).length, 1, `exactly one owner: ${JSON.stringify(results)}`);
     const owner = racers[results.indexOf(true)];
@@ -283,7 +297,7 @@ test('the lock: a takeover in progress is waited for, an abandoned takeover mark
     const marker = path.join(dirs.stateDir, LOCK_TAKEOVER_FILE);
     await fsp.writeFile(lockPath, '2147483000\n'); // dead holder
     await fsp.writeFile(marker, '4242\n'); // another server is inside its takeover right now
-    const c = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64 });
+    const c = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64 });
     assert.equal(await c.acquireLock(), false, 'a fresh marker means a takeover is in progress');
     assert.equal(await exists(marker), true, 'a fresh marker is left alone');
     assert.equal((await fsp.readFile(lockPath, 'utf8')).trim(), '2147483000', 'and so is the lock');
@@ -311,7 +325,7 @@ test('the lock is taken per request: a busy slot is waited for and the lock is g
     assert.equal(await exists(lockPath), false, 'released after the request');
     // A live holder (our own pid) that releases after 60 ms: the request waits, then proceeds.
     await fsp.writeFile(lockPath, `${process.pid + 100000}\n`);
-    const waiter = new BridgeClient({ stateDir: r.dirs.stateDir, prefsDir: r.dirs.prefsDir, maxResponseKb: 64, pollMs: 5, isPidAlive: () => true });
+    const waiter = new BridgeClient({ stateDir: r.dirs.stateDir, maxResponseKb: 64, pollMs: 5, isPidAlive: () => true });
     setTimeout(() => void fsp.unlink(lockPath), 60);
     const t0 = Date.now();
     const env = await waiter.run('return 2', 1000);
@@ -321,7 +335,7 @@ test('the lock is taken per request: a busy slot is waited for and the lock is g
     assert.equal(r.fake.requests.length, 2);
     // A holder that never releases: status() keeps the session but reports lock_held after the ping wait.
     await fsp.writeFile(lockPath, `${process.pid + 100000}\n`);
-    const stuck = new BridgeClient({ stateDir: r.dirs.stateDir, prefsDir: r.dirs.prefsDir, maxResponseKb: 64, pollMs: 5, pingTimeoutMs: 60, isPidAlive: () => true });
+    const stuck = new BridgeClient({ stateDir: r.dirs.stateDir, maxResponseKb: 64, pollMs: 5, pingTimeoutMs: 60, isPidAlive: () => true });
     const s = await stuck.status();
     assert.equal(s.reason, 'lock_held');
     assert.equal(s.lock.holder_pid, process.pid + 100000);
@@ -356,7 +370,7 @@ test('onRequest: one report per request with ordered phases for success, timeout
     await fsp.writeFile(lockPath, `${process.pid + 100000}\n`);
     const blocked = new BridgeClient({
       stateDir: r.dirs.stateDir,
-      prefsDir: r.dirs.prefsDir,
+      
       maxResponseKb: 64,
       pollMs: 5,
       isPidAlive: () => true,
@@ -405,12 +419,12 @@ test('a leftover request file is removed at startup by the lock owner only', asy
     const leftover = path.join(dirs.stateDir, REQUEST_FILE);
     await fsp.writeFile(leftover, 'return { id = "diag" }');
     await fsp.writeFile(path.join(dirs.stateDir, LOCK_FILE), `${process.pid}\n`);
-    const other = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64, pid: process.pid + 100000, isPidAlive: () => true });
+    const other = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64, pid: process.pid + 100000, isPidAlive: () => true });
     await other.acquireLock();
     assert.equal(await other.removeStaleRequest(), false);
     assert.equal(await exists(leftover), true, 'not touched while another live pid holds the lock');
     await fsp.unlink(path.join(dirs.stateDir, LOCK_FILE));
-    const owner = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64 });
+    const owner = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64 });
     await owner.acquireLock();
     assert.equal(await owner.removeStaleRequest(), true);
     assert.equal(await exists(leftover), false);
@@ -462,7 +476,7 @@ test('the session written by a bridge is re-read on every request (never cached)
   try {
     await r.client.ping();
     r.fake.stop();
-    const second = await startFakeBridge({ stateDir: r.dirs.stateDir, prefsDir: r.dirs.prefsDir, session: 'second-session' });
+    const second = await startFakeBridge({ stateDir: r.dirs.stateDir, session: 'second-session' });
     try {
       await r.client.run('return 1', 1000);
       assert.equal(second.requests[0]?.session, 'second-session');
@@ -475,8 +489,8 @@ test('the session written by a bridge is re-read on every request (never cached)
   }
 });
 
-// Windows file semantics: the bridge's loadfile holds next.lua open without share-delete, so the
-// server's delete and rename-over can be refused (EBUSY/EPERM) for a few ms. The fake bridge is
+// Windows file semantics: whatever holds next.otio open while the bridge imports it (unmeasured)
+// could refuse the server's delete and rename-over (EBUSY/EPERM) for a few ms. The fake bridge is
 // Node-to-Node and never reproduces that, so the retry is proven through the injected fs seam.
 const errno = (code: string): NodeJS.ErrnoException => Object.assign(new Error(code), { code });
 
@@ -510,7 +524,7 @@ test('retryTransient: EBUSY/EPERM/EACCES are retried with the injected sleep and
 
 test('a request survives a slot delete and a rename that Windows would refuse twice (EBUSY), and the slot is still cleaned up', async () => {
   const dirs = await makeTempDirs();
-  const fake = await startFakeBridge({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir });
+  const fake = await startFakeBridge({ stateDir: dirs.stateDir });
   const calls = { unlink: 0, rename: 0 };
   const flakyFs = {
     unlink: async (p: fsp.FileHandle | string | Buffer | URL): Promise<void> => {
@@ -522,9 +536,9 @@ test('a request survives a slot delete and a rename that Windows would refuse tw
       return fsp.rename(a, b);
     },
   } as Pick<typeof fsp, 'unlink' | 'rename'>;
-  // Only the retry's own sleeps are short-circuited; the prefs poll keeps its real cadence.
+  // Only the retry's own sleeps are short-circuited; the channel poll keeps its real cadence.
   const quick = (ms: number): Promise<void> => (ms === FS_RETRY_DELAY_MS ? Promise.resolve() : sleep(ms));
-  const client = new BridgeClient({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64, pollMs: 5, fs: flakyFs, sleep: quick });
+  const client = new BridgeClient({ stateDir: dirs.stateDir, maxResponseKb: 64, pollMs: 5, fs: flakyFs, sleep: quick });
   try {
     const env = await client.run('return 1', 2000);
     assert.equal(env.ok, true);
@@ -550,8 +564,8 @@ test('sameStateDir: win32 ignores separator style and case, POSIX only a trailin
 test('status(): a bridge that spells the same state dir the Windows way matches on win32 only', async () => {
   const dirs = await makeTempDirs();
   const win = dirs.stateDir.replace(/\//g, '\\').toUpperCase();
-  const fake = await startFakeBridge({ stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, bridgeStateDir: win });
-  const base = { stateDir: dirs.stateDir, prefsDir: dirs.prefsDir, maxResponseKb: 64, pollMs: 5, pingTimeoutMs: 400 };
+  const fake = await startFakeBridge({ stateDir: dirs.stateDir, bridgeStateDir: win });
+  const base = { stateDir: dirs.stateDir, maxResponseKb: 64, pollMs: 5, pingTimeoutMs: 400 };
   const onWindows = new BridgeClient({ ...base, platform: 'win32' });
   const onMac = new BridgeClient({ ...base, platform: 'darwin' });
   try {

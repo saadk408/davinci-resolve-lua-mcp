@@ -1,19 +1,29 @@
 # Windows: what is assumed, what is measured, and how to measure it
 
-Version 0.2.0 ships Windows support as experimental. The server computes Windows paths and the
-same `.mcpb` installs on Windows, but no Windows machine was available while it was written:
-nothing about DaVinci Resolve's Windows Lua host has been measured. macOS remains the reference
-platform, and every measured fact in the project is a macOS fact. This page lists what the port
-assumes, what a Windows contributor should confirm, the commands to do it with, and how to report.
+Version 0.2.0 shipped Windows support blind: the server computed Windows paths and the same
+`.mcpb` installed on Windows, but no Windows machine was available while it was written, and the
+response channel was `fusion:SetPrefs` + `fusion:SavePrefs()` written to `Fusion.prefs`, exactly as
+on macOS. A Windows contributor then measured DaVinci Resolve Free 21.2.2.9 on Windows 11 and found
+`fusion:SavePrefs` **nil on every Fusion alias** (`fusion`, `fu`, `app`), confirmed reproducible, not
+a sandbox quirk of this project: it matches several open upstream reports against Resolve 21.2's
+Windows Free edition. `SetPrefs`/`GetPrefs` still work (in-memory only; nothing persists without
+`SavePrefs`), and `Timeline:Export(path, resolve.EXPORT_OTIO, ...)` genuinely writes a real,
+parseable file. Version 0.3.0 replaces the prefs-based channel with one built on that: the bridge
+keeps a dedicated, always-empty timeline (`RLB_channel`), writes the session/response envelope into
+one marker's `Note` field, and exports the timeline to an OTIO JSON file under the state directory.
+This is now Windows' only response channel, on both platforms, with no prefs fallback. macOS remains
+the reference platform for the sandbox census itself (what globals exist); the response-channel facts
+below are Windows-measured.
 
 ## What the port assumes
 
 | Item | Value assumed | Source |
 |---|---|---|
 | Per-user scripts folder (the two Lua files go here) | `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility` | Blackmagic's scripting README shipped with Resolve 21.1 (documented) |
-| `Fusion.prefs` (the answer channel) | `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Profiles\Default\Fusion.prefs` | Forum reports, consistent with the README's `Support\Fusion` layout (not documented, not measured) |
+| Response/session channel | `<state_dir>/rlb_channel.otio`, written by `Timeline:Export` of the `RLB_channel` timeline; the `RLBSIG` marker's `Note` holds the hex-encoded envelope | Measured on Resolve Free 21.2.2.9, Windows 11 (`fusion:SavePrefs` is nil; `Export` to OTIO is not) |
+| `Fusion.prefs` | Still exists and is still used by `claude_diag.lua` for its own self-diagnosis (it calls `SavePrefs` and records whether that succeeded); no longer the server's response channel | Measured: `fusion:SavePrefs` returns a normal Lua error ("attempt to call a nil value") on this build, so `claude_diag`'s `RLBDiag` key is never actually written to `Fusion.prefs` here — read its findings from the bins it creates in Resolve instead (Step 3) |
 | Scripting reference for `scripting_api_docs` | `%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting` | Shipped README (documented) |
-| State directory | `%USERPROFILE%\.davinci-resolve-lua-mcp`, stamped into the Lua files with forward slashes | Node's `os.homedir()`; LuaJIT's `loadfile` accepts `/` on Windows (documented) |
+| State directory | `%USERPROFILE%\.davinci-resolve-lua-mcp`, stamped into the Lua files with forward slashes | Node's `os.homedir()`; `loadfile` is nil on this build (measured, both the Console and the Scripts-menu host — see W3/W4 below), so forward slashes are exercised by `bmd.fileexists` and `MediaPool:ImportTimelineFromFile` instead, since 0.4.0 |
 | Claude Desktop folders | `%APPDATA%\Claude\` (direct-download installer); `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\` (Microsoft Store) | Claude Desktop documentation and issue reports |
 | `fuscript` (not used on Windows yet) | `C:\Program Files\Blackmagic Design\DaVinci Resolve\fuscript.exe` | Shipped README (documented) |
 
@@ -30,7 +40,7 @@ assumes, what a Windows contributor should confirm, the commands to do it with, 
 
 1. Install the `.mcpb` as the README describes. Keep the defaults.
 2. Ask Claude for `resolve_status`. Save the whole answer. Record `platform`, `config.scripts_dir`,
-   `config.prefs_dir`, `config.docs_dir`, `state_dir`, `state_dir_ascii`, `bridge_script.outcome`
+   `config.docs_dir`, `state_dir`, `channel_file`, `state_dir_ascii`, `bridge_script.outcome`
    and `config_problems`.
 3. Confirm the two files landed where Resolve looks:
 
@@ -99,10 +109,17 @@ assumes, what a Windows contributor should confirm, the commands to do it with, 
 
 ## Step 3: run claude_diag and decode RLBDiag
 
+`claude_diag.lua` is unchanged from the prefs-based design: it still calls `fusion:SetPrefs` +
+`fusion:SavePrefs()` to report its findings, on purpose, because that call succeeding or failing is
+itself one of the findings. On a build where `SavePrefs` is nil (measured on Resolve Free 21.2.2.9),
+`RLBDiag` is **never actually written** to `Fusion.prefs` — `claude_diag`'s own `R.saves[]` records
+every attempt as failed, and the script still finishes and creates its bins normally, since every
+`SavePrefs` call is wrapped in `pcall`.
+
 1. With the scratch project open, click `Workspace > Scripts > claude_diag`. It runs for about
    35 seconds (a 30-second loop), creates a `claude_diag` bin with one sub-bin per finding, and
    creates and deletes one timeline. Wait for the `RLB_DIAG_DONE` bin to appear.
-2. Decode the result to a file on your Desktop:
+2. Try decoding the result to a file on your Desktop:
 
    ```powershell
    $prefs = Join-Path $env:APPDATA 'Blackmagic Design\DaVinci Resolve\Support\Fusion\Profiles\Default\Fusion.prefs'
@@ -112,36 +129,46 @@ assumes, what a Windows contributor should confirm, the commands to do it with, 
    ```
 
    The pattern `RLBDiag = "` (with the space, the equals sign and the quote) cannot match the
-   previous run's `RLBDiagPrev`. If `$prefs` does not exist, that is finding W1: locate the file and
-   use that path instead.
+   previous run's `RLBDiagPrev`. If the regex finds nothing, that is expected on a build where
+   `SavePrefs` is nil (W4 below) — read the bin names under `claude_diag` in the Media Pool instead:
+   each sub-bin is named after the finding it records, and a bin named after a fatal error means
+   `R.fatal` is set. If `$prefs` does not exist at all, that is finding W1: locate the file and use
+   that path instead.
 
    ```powershell
    Get-ChildItem -Recurse -Filter Fusion.prefs "$env:APPDATA\Blackmagic Design"
    ```
 
-3. The last tool answer decodes the same way; its value is `<id>:<hex>`:
+3. The live response/session channel the server itself uses is no longer `Fusion.prefs`: it is
+   `<state_dir>/rlb_channel.otio`, an OTIO JSON file the bridge writes with `Timeline:Export`. To
+   read the last tool answer by hand:
 
    ```powershell
-   $hex = ([regex]::Match((Get-Content -Raw -LiteralPath $prefs), 'RLBResp = "([^"]*)"').Groups[1].Value -split ':')[1]
+   $otio = Get-Content -Raw -LiteralPath "$env:USERPROFILE\.davinci-resolve-lua-mcp\rlb_channel.otio" | ConvertFrom-Json
+   $note = $otio.tracks.markers | Where-Object { $_.name -eq 'RLBSIG' } | Select-Object -ExpandProperty metadata | Select-Object -ExpandProperty Resolve_OTIO | Select-Object -ExpandProperty Note
+   $bytes = [byte[]]::new($note.Length / 2); for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($note.Substring(2 * $i, 2), 16) }
+   [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json   # -> { session = {...}; resp = {...} }
    ```
 
-   then the `$bytes` and `GetString` lines above.
+   The marker lives at `tracks.markers[]` (the Stack level), not inside either child track's own
+   `markers[]`; a same-named marker on a child track is a decoy and must be ignored (`extractNoteHex`
+   in `src/channel.ts` does this).
 
 ## Facts to confirm
 
 | # | Fact | How | Read it from | macOS value |
 |---|---|---|---|---|
-| W1 | `Fusion.prefs` path | Step 3.2 | `fusion.profile`, `fusion.prefs_path`, `fusion.prefs_exists` in `claude_diag.json` | `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Profiles/Default/Fusion.prefs` |
+| W1 | `Fusion.prefs` path (still used by `claude_diag`'s own self-test, no longer the server's channel) | Step 3.2 | `fusion.profile`, `fusion.prefs_path`, `fusion.prefs_exists` in `claude_diag.json` | `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Profiles/Default/Fusion.prefs` |
 | W2 | The free edition scans the per-user `Support\Fusion\Scripts\Utility` folder | Steps 1.3 to 1.5 | `fusion.scripts_root`, `fusion.scripts_utility` | `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility` |
-| W3 | `bmd.fileexists` and `loadfile` accept the forward-slash state dir | Steps 2.1 and 2.3 succeed | `state_dir.candidates[].next_exists`, `state_dir.chosen`, `request.*`, `request.control_loadfile_self_slashes` | both true |
-| W4 | `SavePrefs` writes a new file (rename) or in place; the server polls `{ino, size, mtimeMs}` and reads the file in full every 20 polls anyway | Run `fsutil file queryfileid "<prefs path>"` before and after one `resolve_status` call (an elevated prompt if it refuses); a different id per save means rename | | new inode every save, single-digit ms |
+| W3 | `bmd.fileexists` accepts the forward-slash state dir; `loadfile` is callable | Steps 2.1 and 2.3 succeed | `state_dir.candidates[].next_exists`, `state_dir.chosen`, `request.*`, `request.control_loadfile_self_slashes` | `bmd.fileexists` true; **`loadfile` measured nil on Resolve Free 21.2.2.9, Windows 11**, in both the Console and the Scripts-menu host (`claude_diag.json`'s `request.loadfile` and the two `control_loadfile_self*` probes all report an `"attempt to call a nil value"` error) — a second, independent regression from `SavePrefs` (W4); this is why 0.4.0 reads the request file via `MediaPool:ImportTimelineFromFile` instead, see `CLAUDE.md`. On macOS both are true |
+| W4 | `fusion:SavePrefs` is callable | Step 3's `R.saves[]`/`claude_diag.json`'s `probes.SavePrefs` | | **measured nil on Resolve Free 21.2.2.9, Windows 11** (an upstream regression, not a sandbox quirk of this project); callable on macOS, single-digit ms, new inode every save |
 | W5 | Line endings of `Fusion.prefs` | `(Get-Content -Raw -LiteralPath $prefs) -match "`r`n"` | | LF |
 | W6 | A non-ASCII `%USERPROFILE%` survives LuaJIT's ANSI `fopen` | Only on such an account: set the State directory setting to a path containing `é`, reinstall, relaunch the script, `resolve_status` | `env.HOME`, `env.USERPROFILE` (mojibake means the code page is not UTF-8); `state_dir_ascii` in `resolve_status` | n/a |
 | W7 | The sandbox census | Step 3 | `env.types` (`io`, `os`, `require`, `package`, `ffi`, `debug`), `env.os_keys`, `env.bmd_keys`, `muted.print`, `muted.io_open` | nil: `io`, `os.execute/remove/rename`, `require`, `package`, `ffi`, `debug`; 28 `bmd.*` keys |
 | W8 | A second click takes over cleanly | Step 2.7 | server log | measured live |
 | W9 | The smoke equivalent passes | Step 2 | | `make smoke` |
 | W10 | Round-trip latency | Step 2.5 | `ping_ms` | about 60 ms |
-| W11 | Sharing errors on `next.lua` (`EBUSY`, `EPERM`) and whether the retry absorbs them | Step 2.6 | server log | none on macOS |
+| W11 | Sharing errors on `next.otio` (`EBUSY`, `EPERM`) and whether the retry absorbs them | Step 2.6 | server log | none on macOS |
 | W12 | Claude Desktop substitutes `${HOME}` on Windows | Step 1.2: `state_dir` is `C:/Users/<you>/.davinci-resolve-lua-mcp` and `config_problems` is empty | | passed through literally, expanded by the server |
 | W13 | Claude Desktop's folders for your install kind | The next section | | `~/Library/Application Support/Claude/`, `~/Library/Logs/Claude/` |
 
@@ -171,9 +198,10 @@ under the `LocalCache\Roaming\Claude` path), and `extensions-installations.json`
 Open an issue titled `Windows measurement: Resolve <version>, Windows <version>, Claude Desktop <direct download | Microsoft Store>`
 with: the `resolve_status` answers from Step 1.2 and Step 2.1, the W1 to W13 table filled in,
 `claude_diag.json` (it contains paths with your user name; redact them if you prefer) and
-`server.log`. Never attach `Fusion.prefs` itself: it holds Resolve's preferences and the last tool
-answer. A measurement that contradicts an assumed value changes a default in the next release and
-moves the line from "assumed" to "measured" in `CLAUDE.md`.
+`server.log`. Never attach `Fusion.prefs` or `rlb_channel.otio` themselves: the former holds
+Resolve's preferences, the latter the last tool answer. A measurement that contradicts an assumed
+value changes a default in the next release and moves the line from "assumed" to "measured" in
+`CLAUDE.md`.
 
 ## Developing on Windows
 

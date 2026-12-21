@@ -3,9 +3,9 @@
   "manifest_version": "0.4",
   "name": "davinci-resolve-lua-mcp",
   "display_name": "DaVinci Resolve Lua MCP",
-  "version": "0.2.0",
-  "description": "Control the free edition of DaVinci Resolve 21.1 from Claude through a Lua script that runs inside Resolve. macOS and Windows (experimental), no Studio licence, no network.",
-  "long_description": "DaVinci Resolve 21.1 removed Python and external scripting from the free edition. This extension talks to Resolve through the one door left: a Lua script launched from Workspace > Scripts inside Resolve, which holds the live `resolve` object and executes Lua on behalf of the server. The server writes request files, the script answers through Fusion preferences; no network is involved. On first run the server copies its two Lua scripts into Resolve's user Utility scripts folder. Then, in Resolve, open a project and run Workspace > Scripts > resolve_mcp_bridge. Windows support is experimental: the paths follow Blackmagic's documented Windows layout (%APPDATA%\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\...) but have not been measured on a Windows machine; macOS is the reference platform. Every path can be overridden in the settings.",
+  "version": "0.4.0",
+  "description": "Control the free edition of DaVinci Resolve 21.1 from Claude through a Lua script that runs inside Resolve. macOS and Windows, no Studio licence, no network.",
+  "long_description": "DaVinci Resolve 21.1 removed Python and external scripting from the free edition. This extension talks to Resolve through the one door left: a Lua script launched from Workspace > Scripts inside Resolve, which holds the live `resolve` object and executes Lua on behalf of the server. The server writes request files; the script answers through a dedicated, always-empty timeline, exported to a JSON file the server reads, since Fusion's own preference-saving call was found to be broken on Resolve 21.2 (no network is involved either way). On first run the server copies its two Lua scripts into Resolve's user Utility scripts folder. Then, in Resolve, open a project and run Workspace > Scripts > resolve_mcp_bridge. Windows paths follow Blackmagic's documented layout (%APPDATA%\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\...); macOS is the reference platform. Every path can be overridden in the settings.",
   "author": {
     "name": "Saad Khan",
     "url": "https://github.com/saadk408"
@@ -30,8 +30,7 @@
         "RLB_SCRIPTS_DIR": "${user_config.scripts_dir}",
         "RLB_AUTO_INSTALL": "${user_config.auto_install_bridge}",
         "RLB_STATE_DIR": "${user_config.state_dir}",
-        "RLB_DEFAULT_TIMEOUT_S": "${user_config.default_timeout_s}",
-        "RLB_PREFS_DIR": "${user_config.prefs_dir}"
+        "RLB_DEFAULT_TIMEOUT_S": "${user_config.default_timeout_s}"
       }
     }
   },
@@ -64,12 +63,6 @@
       "min": 1,
       "max": 300,
       "required": false
-    },
-    "prefs_dir": {
-      "type": "directory",
-      "title": "Resolve Fusion prefs folder",
-      "description": "The folder holding <profile>/Fusion.prefs, which the bridge answers through. Leave empty for the platform default: ~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Profiles on macOS, %APPDATA%\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Profiles on Windows (documented layout, unmeasured).",
-      "required": false
     }
   },
   "compatibility": {
@@ -94,7 +87,41 @@
     { "name": "render_current_timeline", "description": "Queue and start a render of the current timeline into an existing directory, optionally from a named preset; returns the job id." },
     { "name": "get_render_status", "description": "Status, completion percentage and error of one render job, plus whether Resolve is rendering." },
     { "name": "stop_bridge", "description": "Ask the in-Resolve bridge loop to exit cleanly; it must be relaunched from Workspace > Scripts afterwards." },
-    { "name": "scripting_api_docs", "description": "Search Blackmagic's shipped Resolve scripting reference (.pyi signatures, README sections, CHANGELOG) with file and line; flags deprecated and unsupported calls." }
+    { "name": "scripting_api_docs", "description": "Search Blackmagic's shipped Resolve scripting reference (.pyi signatures, README sections, CHANGELOG) with file and line; flags deprecated and unsupported calls." },
+    { "name": "backup_project", "description": "Export the open project to a timestamped .drp file in an existing output directory, with stills and LUTs." },
+    { "name": "duplicate_timeline", "description": "Duplicate the current timeline under a new name; requires confirm=true." },
+    { "name": "create_timeline", "description": "Create a new, empty timeline, optionally with a custom frame rate and resolution; requires confirm=true." },
+    { "name": "get_timeline_settings", "description": "Frame rate, resolution and colour science/colour space settings for the current timeline and the project, side by side." },
+    { "name": "undo_hint", "description": "The last backup_project call this session and how to restore it; Resolve has no scripting undo API." },
+    { "name": "capture_frame", "description": "Export the current frame of the current timeline as a still image, optionally seeking to a timecode first." },
+    { "name": "create_bin", "description": "Find or create a Media Pool sub-bin by name under a bin path; returns the existing one if it's already there." },
+    { "name": "import_media", "description": "Import existing files into the Media Pool under a bin path; returns the new clips." },
+    { "name": "append_clips", "description": "Append Media Pool clips, by unique id, to one existing video track of the current timeline, in order." },
+    { "name": "delete_timeline_items", "description": "Remove one or more clips from the current timeline by unique id, searched across every track; requires confirm=true." },
+    { "name": "trim_timeline_item", "description": "Move a timeline item's start and/or end to a new absolute timeline frame; requires confirm=true." },
+    { "name": "set_clip_properties", "description": "Set a timeline item's Transform, Crop and Opacity/CompositeEnabled properties; returns the properties before and after." },
+    { "name": "set_clip_color", "description": "Set or clear the colour tag of one or more timeline items, found by unique id." },
+    { "name": "set_clips_enabled", "description": "Enable or disable one or more timeline items, found by unique id." },
+    { "name": "add_markers_batch", "description": "Add several markers to the current timeline in one call; one bad frame fails only that marker." },
+    { "name": "find_clip", "description": "Search every Media Pool bin recursively for clips by filename substring or exact Start TC." },
+    { "name": "set_timeline_format", "description": "Change the current timeline's frame rate and/or resolution; requires confirm=true." },
+    { "name": "import_timeline_file", "description": "Import an .otio or .fcpxml file as a new timeline; dry_run previews the linked/missing report without leaving anything behind." },
+    { "name": "add_overlay", "description": "Place a Media Pool clip on an existing video track at a given range, with a composite mode and opacity." },
+    { "name": "set_cinematic_crop", "description": "Narrow the current timeline to a cinematic ratio, with letterbox bars or a native crop-scaled resolution." },
+    { "name": "list_luts", "description": "Lists LUT files found under Resolve's system and per-user LUT folders on disk." },
+    { "name": "apply_lut", "description": "Sets a LUT on one grading node for one or more timeline items." },
+    { "name": "apply_cdl", "description": "Sets an ASC CDL correction (slope/offset/power/saturation) on one grading node." },
+    { "name": "apply_look", "description": "Applies a saved DRX grade look to one or more timeline items." },
+    { "name": "copy_grade", "description": "Copies the full node graph from one reference clip to one or more targets." },
+    { "name": "manage_grade_versions", "description": "Lists, adds, loads, deletes or renames a clip's local or remote grade versions." },
+    { "name": "reset_grades", "description": "Resets every node of one or more timeline items back to identity." },
+    { "name": "add_title", "description": "Inserts a Fusion title at an exact timecode and sets its text, font, colour and size." },
+    { "name": "add_logo", "description": "Places a logo or watermark image on a video track, sized and positioned by corner, margin and width percent." },
+    { "name": "add_lower_third", "description": "Builds a text overlay as a reusable compound clip and places it non-destructively on any video track." },
+    { "name": "add_intro_outro", "description": "Inserts an intro at the start (ripple-shifting the whole timeline) and/or appends an outro at the end." },
+    { "name": "apply_fusion_template", "description": "Imports an external Fusion composition (.comp) onto one timeline item." },
+    { "name": "add_end_card", "description": "Builds a text end card as a reusable compound clip and appends it after everything on a video track." },
+    { "name": "make_vertical_variant", "description": "Duplicates the current timeline into a vertical (portrait) variant and crops every clip to fill the new frame." }
   ],
   "tools_generated": false,
   "privacy_policies": ["https://github.com/saadk408/davinci-resolve-lua-mcp/blob/main/PRIVACY.md"]

@@ -38,7 +38,6 @@ async function rig(options: Omit<MainOptions, 'runtime'> = {}, beforeExitCapMs =
   const [ct, st] = InMemoryTransport.createLinkedPair();
   const env = {
     RLB_STATE_DIR: dirs.stateDir,
-    RLB_PREFS_DIR: dirs.prefsDir,
     RLB_DOCS_DIR: dirs.docsDir,
     RLB_SCRIPTS_DIR: dirs.scriptsDir,
     RLB_AUTO_INSTALL: 'false',
@@ -62,17 +61,17 @@ async function rig(options: Omit<MainOptions, 'runtime'> = {}, beforeExitCapMs =
 
 /** A request the (silent) fake bridge never answers, so the lock stays held while it is pending. */
 async function holdSlot(r: Rig): Promise<{ pending: Promise<unknown>; stop: () => void }> {
-  const fake = await startFakeBridge({ stateDir: r.dirs.stateDir, prefsDir: r.dirs.prefsDir, mode: 'silent' });
+  const fake = await startFakeBridge({ stateDir: r.dirs.stateDir, mode: 'silent' });
   const pending = r.client.callTool({ name: 'run_lua', arguments: { code: 'return 1', timeout_s: 1 } });
   await waitFor(() => exists(r.lockPath));
   return { pending, stop: () => fake.stop() };
 }
 
-test('main() without options serves the 15 tools, never holds the lock while idle and exits 0 on SIGTERM', async () => {
+test('main() without options serves the 49 tools, never holds the lock while idle and exits 0 on SIGTERM', async () => {
   const r = await rig();
   try {
     const { tools } = await r.client.listTools();
-    assert.equal(tools.length, 15);
+    assert.equal(tools.length, 49);
     assert.equal(await exists(r.lockPath), false, 'no lock while idle');
     const status = await r.client.callTool({ name: 'resolve_status', arguments: {} });
     assert.notEqual(status.isError, true);
@@ -118,7 +117,7 @@ test('wrapServer sees the McpServer exactly once, and beforeExit is awaited befo
   try {
     const { tools } = await r.client.listTools();
     assert.equal(wrapCalls, 1);
-    assert.equal(tools.length, 16);
+    assert.equal(tools.length, 50);
     const probe = await r.client.callTool({ name: 'hook_probe', arguments: {} });
     assert.equal((probe.content as Array<{ text?: string }>)[0]?.text, 'probe');
     const exit = r.proc.exit.bind(r.proc);

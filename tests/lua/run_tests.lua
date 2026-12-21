@@ -21,8 +21,8 @@ if not DIR or #DIR == 0 then DIR = os.tmpname() .. ".d" end
 local STATE = DIR .. "/state"
 local mk = os.execute("mkdir -p '" .. STATE .. "'")   -- true (5.2 style) or 0 (5.1 style)
 assert(mk == true or mk == 0, "cannot create " .. STATE)
-local PREFS_FILE = DIR .. "/Fusion.prefs"
-local RQ = STATE .. "/next.lua"
+local RQ = STATE .. "/next.otio"
+local REQUEST_MARKER = "RLBREQ"
 local PREFIX = "Global.ResolveLuaBridge."
 
 ---------------------------------------------------------------------------
@@ -71,7 +71,28 @@ local function lit(v)
   return tostring(v)
 end
 
--- Writes <state>/next.lua the way the server does (tmp + rename). Defaults: v = 1, ts = now.
+local function hex_enc(s) return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end)) end
+
+-- Writes <state>/next.otio the way the server does (requestOtio.ts's buildRequestOtio): a minimal
+-- OTIO doc with one RLBREQ marker whose Note is hex(text), tmp + rename. write_request builds the
+-- Lua chunk text first; the malformed-Lua error-path tests call write_request_text directly.
+local function write_request_text(text)
+  local doc = {
+    OTIO_SCHEMA = "Timeline.1",
+    tracks = {
+      OTIO_SCHEMA = "Stack.1",
+      markers = { {
+        OTIO_SCHEMA = "Marker.2", name = REQUEST_MARKER,
+        metadata = { Resolve_OTIO = { Keywords = {}, Note = hex_enc(text) } },
+      } },
+      children = {},
+    },
+  }
+  write_file(RQ .. ".tmp", dkjson.encode(doc))
+  assert(os.rename(RQ .. ".tmp", RQ))
+end
+
+-- Defaults: v = 1, ts = now.
 local function write_request(t)
   local r = { v = 1, ts = os.time() }
   for k, v in pairs(t) do r[k] = v end
@@ -81,12 +102,13 @@ local function write_request(t)
   end
   if r.code then lines[#lines + 1] = "  code = [==[" .. r.code .. "]==]," end
   lines[#lines + 1] = "}"
-  write_file(RQ .. ".tmp", table.concat(lines, "\n") .. "\n")
-  assert(os.rename(RQ .. ".tmp", RQ))
+  write_request_text(table.concat(lines, "\n") .. "\n")
 end
 
 ---------------------------------------------------------------------------
--- Stubs: bmd, fusion (with a prefs store that serialises like Fusion.prefs), resolve
+-- Stubs: bmd, fusion (an in-memory SetPrefs/GetPrefs store, no SavePrefs: measured nil), a
+-- project/timeline/media-pool stub so acquire_channel can find-or-create "RLB_channel" and
+-- write_channel_once can really export an OTIO-shaped JSON file to disk, resolve
 ---------------------------------------------------------------------------
 
 local function obj(name, methods)
@@ -110,6 +132,8 @@ local bmd_stub = {
   getpid = function() return 4242 end,
 }
 
+-- SetPrefs/GetPrefs: in-memory only (SavePrefs is nil, measured on Resolve 21.2.2 Windows free;
+-- the bridge no longer calls it). Only OWNER_KEY is ever written through this.
 local prefs = { Global = { Script = { AllowAutomaticScripts = 0 } } }
 local function split(path)
   local parts = {}
@@ -133,51 +157,119 @@ local function pset(path, v)
   end
   t[parts[#parts]] = v
 end
-local function rlb(key) return pget(PREFIX .. key) end
 
--- Fusion writes strings with \" \\ \n escaped and everything else raw (measured on Resolve).
-local function lua_str(s)
-  return '"' .. (s:gsub('[\\"\n]', { ["\\"] = "\\\\", ['"'] = '\\"', ["\n"] = "\\n" })) .. '"'
-end
-local function serialize(t, indent)
-  local keys = {}
-  for k in pairs(t) do keys[#keys + 1] = k end
-  table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-  local out = { "{\n" }
-  for _, k in ipairs(keys) do
-    local v = t[k]
-    local ks = (type(k) == "string" and k:match("^[%a_][%w_]*$")) and k or ("[" .. lua_str(tostring(k)) .. "]")
-    local vs
-    if type(v) == "table" then vs = serialize(v, indent .. "\t")
-    elseif type(v) == "string" then vs = lua_str(v)
-    else vs = tostring(v) end
-    out[#out + 1] = indent .. "\t" .. ks .. " = " .. vs .. ",\n"
-  end
-  out[#out + 1] = indent .. "}"
-  return table.concat(out)
-end
-
-local FU = { saves = 0, sets = 0, fail_saves = 0, throw_set = 0,
-             profile = DIR .. "/Library/Application Support/BMD/Fusion/Profiles/Default/" }
+local FU = { sets = 0, profile = DIR .. "/Library/Application Support/BMD/Fusion/Profiles/Default/" }
 local fusion_stub = obj("Fusion", {
   GetPrefs = function(_, path) return pget(path) end,
   SetPrefs = function(_, path, v)
-    if FU.throw_set > 0 then FU.throw_set = FU.throw_set - 1; error("SetPrefs exploded") end
     FU.sets = FU.sets + 1
     pset(path, v)
     return true
-  end,
-  SavePrefs = function()
-    FU.saves = FU.saves + 1
-    if FU.fail_saves > 0 then FU.fail_saves = FU.fail_saves - 1; return false end
-    write_file(PREFS_FILE, serialize(prefs, "") .. "\n")
-    return nil
   end,
   MapPath = function(_, p)
     if p == "Profile:" then return FU.profile end
     return p
   end,
 })
+
+-- The channel: one dedicated timeline per project, one marker, exported to a real file on disk
+-- each time, exactly like production. CH.fail_exports/CH.throw_add_marker inject failures the way
+-- a busy Resolve or a thrown Lua error would, for the retry tests; CH.fail_imports does the same
+-- for ImportTimelineFromFile (the request reader, since loadfile is nil in the Scripts-menu host).
+local CH = { exports = 0, fail_exports = 0, throw_add_marker = 0, imports = 0, fail_imports = 0 }
+
+local function timeline_stub(name, initial_markers)
+  local markers = initial_markers or {}
+  return obj("Timeline", {
+    GetName = function() return name end,
+    GetMarkers = function()
+      local out = {}
+      for frame, m in pairs(markers) do out[frame] = { name = m.name, note = m.note, color = m.color, duration = m.duration } end
+      return out
+    end,
+    DeleteMarkerAtFrame = function(_, frame) markers[frame] = nil; return true end,
+    AddMarker = function(_, frame, color, mname, note, duration)
+      if CH.throw_add_marker > 0 then CH.throw_add_marker = CH.throw_add_marker - 1; error("AddMarker exploded") end
+      markers[frame] = { color = color, name = mname, note = note, duration = duration }
+      return true
+    end,
+    Export = function(_, path)
+      CH.exports = CH.exports + 1
+      if CH.fail_exports > 0 then CH.fail_exports = CH.fail_exports - 1; return false end
+      local keys = {}
+      for k in pairs(markers) do keys[#keys + 1] = k end
+      table.sort(keys)
+      local marker_list = {}
+      for _, k in ipairs(keys) do
+        local m = markers[k]
+        marker_list[#marker_list + 1] = {
+          OTIO_SCHEMA = "Marker.2", name = m.name, color = string.upper(m.color),
+          metadata = { Resolve_OTIO = { Keywords = {}, Note = m.note } }, marked_range = {},
+        }
+      end
+      write_file(path, dkjson.encode({
+        OTIO_SCHEMA = "Timeline.1",
+        tracks = { OTIO_SCHEMA = "Stack.1", markers = marker_list,
+          children = { { kind = "Video", markers = {} }, { kind = "Audio", markers = {} } } },
+      }))
+      return true
+    end,
+  })
+end
+
+-- Reads a request OTIO (written by write_request_text, or by the server's requestOtio.ts) and
+-- returns a frame-keyed markers table, the shape GetMarkers() returns; nil mirrors a failed import.
+local function import_markers_from_otio(path)
+  local content = read_file(path)
+  if not content then return nil end
+  local ok, doc = pcall(dkjson.decode, content)
+  if not ok or type(doc) ~= "table" then return nil end
+  local list_ = doc.tracks and doc.tracks.markers
+  if type(list_) ~= "table" then return nil end
+  local out = {}
+  for _, m in ipairs(list_) do
+    local note = m.metadata and m.metadata.Resolve_OTIO and m.metadata.Resolve_OTIO.Note
+    out[0] = { name = m.name, note = note }
+  end
+  return out
+end
+
+local PROJ = { timelines = {}, current = nil }
+local mp_stub = obj("MediaPool", {
+  CreateEmptyTimeline = function(_, name)
+    local tl = timeline_stub(name)
+    PROJ.timelines[#PROJ.timelines + 1] = tl
+    PROJ.current = tl
+    return tl
+  end,
+  ImportTimelineFromFile = function(_, path, opts)
+    CH.imports = CH.imports + 1
+    if CH.fail_imports > 0 then CH.fail_imports = CH.fail_imports - 1; return nil end
+    local markers = import_markers_from_otio(path)
+    if markers == nil then return nil end
+    local tl = timeline_stub((opts and opts.timelineName) or "imported", markers)
+    PROJ.timelines[#PROJ.timelines + 1] = tl
+    PROJ.current = tl
+    return tl
+  end,
+  DeleteTimelines = function(_, list_)
+    for _, tl in ipairs(list_) do
+      for i, t in ipairs(PROJ.timelines) do
+        if t == tl then table.remove(PROJ.timelines, i); break end
+      end
+      if PROJ.current == tl then PROJ.current = nil end
+    end
+    return true
+  end,
+})
+local project_stub = obj("Project", {
+  GetTimelineCount = function() return #PROJ.timelines end,
+  GetTimelineByIndex = function(_, i) return PROJ.timelines[i] end,
+  GetMediaPool = function() return mp_stub end,
+  GetCurrentTimeline = function() return PROJ.current end,
+  SetCurrentTimeline = function(_, tl) PROJ.current = tl; return true end,
+})
+local pm_stub = obj("ProjectManager", { GetCurrentProject = function() return project_stub end })
 
 local RS = { version_throws = false }
 local resolve_stub = obj("Resolve", {
@@ -189,6 +281,8 @@ local resolve_stub = obj("Resolve", {
   GetVersion = function() return list({ 21, 1, 0, 17, "" }) end,
   Fusion = function() return fusion_stub end,
   IsStudio = function() return false end,
+  GetProjectManager = function() return pm_stub end,
+  EXPORT_OTIO = "OTIO", EXPORT_NONE = "NONE",
 })
 
 rawset(_G, "bmd", bmd_stub)
@@ -199,26 +293,39 @@ rawset(_G, "Resolve", nil)
 local M = assert(loadfile(BRIDGE))("RLB_BRIDGE_TESTING")
 check("bridge exported its internals", type(M) == "table" and type(M.json) == "function")
 
--- Always returns an id string and a table (with .error set when the response is unusable).
-local function decode_resp(s)
-  if type(s) ~= "string" then return "", { error = "no RLBResp" } end
-  local id, hx = s:match("^([^:]*):(.*)$")
-  if not id then return "", { error = "no id prefix" } end
-  local t, _, err = dkjson.decode(unhex(hx))
-  if type(t) ~= "table" then return id, { error = "decode failed: " .. tostring(err) } end
-  return id, t
+local CHANNEL_PATH = STATE .. "/" .. M.CHANNEL_FILE
+
+-- Reads an exported channel file (defaults to CHANNEL_PATH) and returns (session, resp), each the
+-- decoded table or nil when absent/undecodable -- mirrors src/channel.ts's extractChannelBody.
+local function channel_body(path)
+  local content = read_file(path or CHANNEL_PATH)
+  if not content then return nil, nil end
+  local doc = dkjson.decode(content)
+  if type(doc) ~= "table" or type(doc.tracks) ~= "table" or type(doc.tracks.markers) ~= "table" then return nil, nil end
+  local note
+  for _, m in ipairs(doc.tracks.markers) do
+    if m.name == M.CHANNEL_MARKER then
+      note = m.metadata and m.metadata.Resolve_OTIO and m.metadata.Resolve_OTIO.Note
+      break
+    end
+  end
+  if type(note) ~= "string" then return nil, nil end
+  local body = dkjson.decode(unhex(note))
+  if type(body) ~= "table" then return nil, nil end
+  return body.session, body.resp
 end
 
-local function session_table()
-  local t = dkjson.decode(unhex(rlb("RLBSession")))
-  if type(t) ~= "table" then return { error = "undecodable RLBSession" } end
-  return t
+-- Always returns an id string and a table (with .error set when there is no usable response yet).
+local function last_resp(path)
+  local _, resp = channel_body(path)
+  if type(resp) ~= "table" then return "", { error = "no response yet" } end
+  return tostring(resp.id or ""), resp
 end
 
 local function fresh_start()
   remove_file(RQ)
   local st = M.start({ resolve = resolve_stub, fusion = fusion_stub, state_dir = STATE })
-  FU.saves = 0
+  CH.exports = 0
   return st
 end
 
@@ -363,25 +470,39 @@ eq("max_kb nan", M.request_max_kb({ max_kb = 0 / 0 }), 1)
 eq("max_kb 16", M.request_max_kb({ max_kb = 16 }), 16)
 
 ---------------------------------------------------------------------------
--- 10. load_request
+-- 10. load_request: reads next.otio by importing it (loadfile is nil in the Scripts-menu host,
+-- measured on Resolve 21.2.2 Windows free), then load()s the text its marker carries, same as
+-- loadfile did before. CH.imports/fail_imports and PROJ exercise the import+cleanup+restore dance.
 ---------------------------------------------------------------------------
 group("load_request")
+local lr_st = { project = project_stub, media_pool = mp_stub }
+local before_tl, before_count = PROJ.current, #PROJ.timelines
 write_request({ id = "r1", op = "ping", session = "*" })
-local q, qerr = M.load_request(RQ)
+local q, qerr = M.load_request(lr_st, RQ)
 check("valid", type(q) == "table" and q.id == "r1", qerr)
-write_file(RQ, "return { id = ")
-q, qerr = M.load_request(RQ)
-check("syntax error", q == nil and qerr:match("^loadfile:") ~= nil, qerr)
-write_file(RQ, "error('boom')")
-q, qerr = M.load_request(RQ)
+check("current timeline restored", PROJ.current == before_tl)
+check("imported timeline cleaned up", #PROJ.timelines == before_count)
+write_request_text("return { id = ")
+q, qerr = M.load_request(lr_st, RQ)
+check("syntax error", q == nil and qerr:match("^load:") ~= nil, qerr)
+write_request_text("error('boom')")
+q, qerr = M.load_request(lr_st, RQ)
 check("runtime error", q == nil and qerr:match("^request chunk error:") ~= nil, qerr)
-write_file(RQ, "return 42")
-q, qerr = M.load_request(RQ)
+write_request_text("return 42")
+q, qerr = M.load_request(lr_st, RQ)
 check("returns number", q == nil and qerr:match("not return a table") ~= nil, qerr)
-q, qerr = M.load_request(STATE .. "/nope.lua")
+q, qerr = M.load_request(lr_st, STATE .. "/nope.otio")
 check("nonexistent", q == nil and qerr ~= nil)
-write_file(RQ, "leak = 1; return { id = 'x', o = os }")
-q, qerr = M.load_request(RQ)
+q, qerr = M.load_request({ project = nil, media_pool = nil }, RQ)
+check("no project/media pool", q == nil and qerr:match("no project or media pool") ~= nil, qerr)
+CH.fail_imports = 1
+write_request({ id = "r2", op = "ping", session = "*" })
+q, qerr = M.load_request(lr_st, RQ)
+check("import failure reported", q == nil and qerr:match("^import:") ~= nil, qerr)
+q, qerr = M.load_request(lr_st, RQ) -- the file is unchanged; the next attempt succeeds
+check("retried import succeeds", type(q) == "table" and q.id == "r2", qerr)
+write_request_text("leak = 1; return { id = 'x', o = os }")
+q, qerr = M.load_request(lr_st, RQ)
 check("empty env: no global leak", rawget(_G, "leak") == nil)
 check("empty env: no os", q ~= nil and q.o == nil, qerr)
 remove_file(RQ)
@@ -491,30 +612,30 @@ s = M.fit_response(f, setmetatable({}, { __index = function() error("no") end })
 check("encode error survives", dkjson.decode(s) ~= nil)
 
 ---------------------------------------------------------------------------
--- 13. save_prefs and set_response
+-- 13. write_channel_once and save_channel
 ---------------------------------------------------------------------------
-group("prefs")
-local st1 = { fusion = fusion_stub, session = "s" }
-FU.fail_saves, FU.saves = 2, 0
-local sok, attempts = M.save_prefs(st1)
+group("channel")
+local ch_tl = timeline_stub(M.CHANNEL_TIMELINE)
+local st1 = {
+  resolve = resolve_stub, channel_tl = ch_tl, channel_path = DIR .. "/ch1.otio", session = "s",
+  session_text = M.session_text({ session = "s", pid = 1, started = 0, product = "P", version = "V",
+    profile = "pr", state_dir = STATE, state_dir_source = "opts" }, "running"),
+}
+CH.fail_exports, CH.exports = 2, 0
+local sok, attempts = M.save_channel(st1)
 check("retry succeeds on attempt 3", sok and attempts == 3, attempts)
-eq("saves counted", FU.saves, 3)
-FU.fail_saves, FU.saves = 5, 0
-sok, attempts = M.save_prefs(st1)
+eq("exports counted", CH.exports, 3)
+CH.fail_exports, CH.exports = 5, 0
+sok, attempts = M.save_channel(st1)
 check("five failures give up", not sok and attempts == 5, attempts)
-FU.fail_saves = 0
-FU.throw_set = 2
-local rok, rerr = M.set_response(st1, "id1", "{}")
-check("SetPrefs throwing twice fails", rok == false, rerr)
-FU.throw_set = 1
-rok, rerr = M.set_response(st1, "id1", "{}")
-check("SetPrefs throwing once falls back to minimal", rok == true and rerr == "minimal", rerr)
-local mid, mresp = decode_resp(rlb("RLBResp"))
-check("minimal envelope", mid == "id1" and mresp.ok == false and tostring(mresp.error):match("^SetPrefs:") ~= nil, mresp.error)
-FU.throw_set = 0
-rok = M.set_response(st1, "id2", '{"x":1}')
-check("set ok", rok == true)
-eq("stored", rlb("RLBResp"), "id2:" .. M.hex('{"x":1}'))
+CH.fail_exports = 0
+CH.throw_add_marker = 1
+local wok, werr = M.write_channel_once(st1)
+check("AddMarker throwing fails this attempt", wok == false, werr)
+wok = M.write_channel_once(st1)
+check("next attempt (no more throws) succeeds", wok == true, werr)
+local sess1 = channel_body(st1.channel_path)
+check("channel file holds our session", sess1 and sess1.session == "s" and sess1.state == "running", sess1 and sess1.state)
 
 ---------------------------------------------------------------------------
 -- 14. resolve_state_dir
@@ -588,10 +709,10 @@ af, afsrc = M.acquire_fusion(resolve_stub)
 check("resolve:Fusion()", af == fusion_stub and afsrc == "resolve:Fusion()", afsrc)
 af, afsrc = M.acquire_fusion(nil)
 check("none", af == nil, afsrc)
-FU.saves = 0
+CH.exports = 0
 local lonely = obj("Resolve", { GetProductName = function() return "DaVinci Resolve" end, Fusion = function() return nil end })
 local st_nf, err_nf = M.start({ resolve = lonely, state_dir = STATE })
-check("start without fusion returns nil, no save", st_nf == nil and FU.saves == 0, err_nf)
+check("start without fusion returns nil, no save", st_nf == nil and CH.exports == 0, err_nf)
 rawset(_G, "fusion", fusion_stub)
 
 ---------------------------------------------------------------------------
@@ -599,13 +720,12 @@ rawset(_G, "fusion", fusion_stub)
 ---------------------------------------------------------------------------
 group("start")
 remove_file(RQ)
-FU.saves = 0
-prefs.Global.ResolveLuaBridge = { RLBDiag = "old", RLBProbe64K = "zzz", RLBResp = "old:00", RLBMem = "m" }
+CH.exports = 0
 local st = M.start({ resolve = resolve_stub, fusion = fusion_stub, state_dir = STATE })
 check("started", st ~= nil)
-eq("one save", FU.saves, 1)
-local sess = session_table()
-check("state running", sess and sess.state == "running", rlb("RLBSession"))
+eq("one export", CH.exports, 1)
+local sess = channel_body()
+check("state running", sess and sess.state == "running", sess)
 eq("session", sess.session, st.session)
 eq("pid", sess.pid, 4242)
 eq("state_dir", sess.state_dir, STATE)
@@ -616,37 +736,33 @@ eq("version", sess.version, "21.1.0.17")
 eq("profile", sess.profile, FU.profile)
 check("started epoch", type(sess.started) == "number" and sess.started > 1700000000)
 check("v", sess.v == 1)
-for _, k in ipairs(M.DIAG_KEYS) do eq("cleared " .. k, rlb(k), "") end
-eq("RLBResp cleared", rlb("RLBResp"), "")
+eq("no response yet", (last_resp()), "")
 check("session token sanitised", st.session:match("^[%w%-]+$") ~= nil, st.session)
 write_request({ id = "pre1", op = "ping", session = "*" })
-FU.saves = 0
+CH.exports = 0
 local st2 = M.start({ resolve = resolve_stub, fusion = fusion_stub, state_dir = STATE })
 eq("pre-existing request recorded", st2.last_id, "pre1")
-eq("start save", FU.saves, 1)
+eq("start export", CH.exports, 1)
 eq("loop ignores pre-existing", M.run_loop(st2, 5, 0), "ticks")
-eq("no response for it", FU.saves, 1)
-eq("RLBResp still empty", rlb("RLBResp"), "")
+eq("no response for it", CH.exports, 1)
+eq("still no response", (last_resp()), "")
 check("second session differs", st2.session ~= st.session)
 write_file(RQ, "return {")
 local st3 = M.start({ resolve = resolve_stub, fusion = fusion_stub, state_dir = STATE })
 check("unreadable pre-existing gets a backoff", st3 and st3.last_id == nil and st3.bad_until > 0)
 remove_file(RQ)
 rawset(_G, "resolve", nil)
-FU.saves = 0
+CH.exports = 0
 local st4, err4 = M.start({ fusion = fusion_stub, state_dir = STATE })
 check("no resolve returns nil", st4 == nil and err4 ~= nil, err4)
-sess = session_table()
-check("session state error", sess and sess.state == "error" and sess.error ~= nil, rlb("RLBSession"))
-eq("error written with one save", FU.saves, 1)
+eq("no resolve: nothing written (channel needs resolve)", CH.exports, 0)
 rawset(_G, "resolve", resolve_stub)
 local saved_profile = FU.profile
 FU.profile = "nope"
-FU.saves = 0
+CH.exports = 0
 local st5, err5 = M.start({ resolve = resolve_stub, fusion = fusion_stub, getenv = function() return nil end })
 check("no state dir returns nil", st5 == nil and err5 ~= nil and err5:match("no state directory") ~= nil, err5)
-sess = session_table()
-check("no state dir: session error", sess and sess.state == "error")
+eq("no state dir: nothing written (channel path needs state_dir too)", CH.exports, 0)
 FU.profile = saved_profile
 local st6 = M.start({ resolve = resolve_stub, fusion = fusion_stub, getenv = genv({ HOME = DIR .. "/home" }) })
 check("HOME state dir", st6 and st6.state_dir == DIR .. "/home/.davinci-resolve-lua-mcp" and st6.state_dir_source == "HOME", st6 and st6.state_dir)
@@ -655,22 +771,22 @@ local st6w = M.start({ resolve = resolve_stub, fusion = fusion_stub, getenv = ge
 check("USERPROFILE state dir", st6w and st6w.state_dir == DIR .. "/home/.davinci-resolve-lua-mcp" and st6w.state_dir_source == "USERPROFILE", st6w and st6w.state_dir)
 eq("missing state dir is not an error (USERPROFILE)", M.run_loop(st6w, 3, 0), "ticks")
 remove_file(RQ)
-FU.fail_saves, FU.saves = 5, 0
+CH.fail_exports, CH.exports = 5, 0
 local st7 = M.start({ resolve = resolve_stub, fusion = fusion_stub, state_dir = STATE })
 check("failed start save recorded", st7 and st7.session_saved == false and st7.start_save.ok == false, st7 and st7.start_save.error)
-eq("failed start save: five attempts", FU.saves, 5)
+eq("failed start save: five attempts", CH.exports, 5)
 B.clock = 400
-FU.fail_saves, FU.saves = 5, 0
+CH.fail_exports, CH.exports = 5, 0
 M.run_loop(st7, 10, 0)
-eq("start save retried once per second", FU.saves, 5)
+eq("start save retried once per second", CH.exports, 5)
 B.clock = 401.5
-FU.fail_saves, FU.saves = 0, 0
+CH.fail_exports, CH.exports = 0, 0
 M.run_loop(st7, 3, 0)
-check("start save lands on retry", st7.session_saved == true and FU.saves == 1, FU.saves)
-check("retried session on disk", (read_file(PREFS_FILE) or ""):find(M.hex('"session":"' .. st7.session .. '"'), 1, true) ~= nil)
+check("start save lands on retry", st7.session_saved == true and CH.exports == 1, CH.exports)
+check("retried session on disk", (read_file(CHANNEL_PATH) or ""):find(M.hex('"session":"' .. st7.session .. '"'), 1, true) ~= nil)
 write_request({ id = "ps", op = "ping", session = "*" })
 M.run_loop(st7, 3, 0)
-local prid, presp = decode_resp(rlb("RLBResp"))
+local prid, presp = last_resp()
 check("ping reports the start save", prid == "ps" and presp.result and presp.result.session_saved == true
   and type(presp.result.start_save) == "table" and presp.result.start_save.ok == false and presp.result.start_save.retries == 2,
   presp.result and presp.result.start_save and presp.result.start_save.retries)
@@ -682,8 +798,8 @@ group("run_loop")
 st = fresh_start()
 write_request({ id = "p1", op = "ping", session = "*" })
 eq("ping ticks", M.run_loop(st, 5, 0), "ticks")
-eq("ping one save", FU.saves, 1)
-local rid, resp = decode_resp(rlb("RLBResp"))
+eq("ping one save", CH.exports, 1)
+local rid, resp = last_resp()
 eq("ping id", rid, "p1")
 check("ping ok", resp.ok == true, resp.error)
 eq("ping op", resp.op, "ping")
@@ -693,13 +809,13 @@ eq("ping session", resp.session, st.session)
 eq("ping state_dir", resp.result.state_dir, STATE)
 check("ping uptime", type(resp.result.uptime_s) == "number")
 eq("lingering file: no rerun", M.run_loop(st, 5, 0), "ticks")
-eq("saves unchanged", FU.saves, 1)
+eq("saves unchanged", CH.exports, 1)
 check("waited per tick", B.waited >= 0)
 write_request({ id = "r1", op = "run", session = st.session,
                 code = 'print("hi"); return { n = 1, l = resolve:GetVersion(), e = {} }' })
 M.run_loop(st, 5, 0)
-eq("run save", FU.saves, 2)
-rid, resp = decode_resp(rlb("RLBResp"))
+eq("run save", CH.exports, 2)
+rid, resp = last_resp()
 eq("run id", rid, "r1")
 check("run ok", resp.ok == true, resp.error)
 eq("run print", resp.prints[1], "hi")
@@ -708,85 +824,86 @@ check("list encoded as array", resp.result.l[1] == 21 and #resp.result.l == 5)
 check("ms present", type(resp.ms) == "number")
 write_request({ id = "t1", op = "ping", session = "someone-else" })
 eq("takeover", M.run_loop(st, 5, 0), "takeover")
-eq("takeover writes nothing", FU.saves, 2)
+eq("takeover writes nothing", CH.exports, 2)
 st = M.start({ resolve = resolve_stub, fusion = fusion_stub, state_dir = STATE })
-FU.saves = 0
+CH.exports = 0
 eq("takeover request is pre-existing for the new loop", st.last_id, "t1")
 write_request({ id = "s1", op = "ping", session = "*", ts = os.time() - 200 })
 M.run_loop(st, 5, 0)
-eq("stale: one save", FU.saves, 1)
-rid, resp = decode_resp(rlb("RLBResp"))
+eq("stale: one save", CH.exports, 1)
+rid, resp = last_resp()
 check("stale error", rid == "s1" and resp.ok == false and resp.error:match("^stale request") ~= nil, resp.error)
 write_request({ id = "v2", op = "ping", session = "*", v = 2 })
 M.run_loop(st, 5, 0)
-rid, resp = decode_resp(rlb("RLBResp"))
+rid, resp = last_resp()
 check("v=2 error", rid == "v2" and resp.ok == false and resp.error:match("protocol version") ~= nil, resp.error)
 write_request({ id = "nocode", op = "run", session = st.session })
 M.run_loop(st, 5, 0)
-rid, resp = decode_resp(rlb("RLBResp"))
+rid, resp = last_resp()
 check("run without code error", rid == "nocode" and resp.ok == false and resp.error == "run without code", resp.error)
 write_request({ id = "wild", op = "run", session = "*", code = "return 1" })
-FU.saves = 0
+CH.exports = 0
 M.run_loop(st, 5, 0)
-rid, resp = decode_resp(rlb("RLBResp"))
+rid, resp = last_resp()
 check("wildcard run rejected", rid == "wild" and resp.ok == false and tostring(resp.error):match("^run needs") ~= nil, resp.error)
-eq("wildcard run: error saved", FU.saves, 1)
-write_file(RQ, "return { id = 'bad id', v = 1, session = '*', op = 'ping', ts = " .. os.time() .. " }")
-FU.saves = 0
+eq("wildcard run: error saved", CH.exports, 1)
+write_request_text("return { id = 'bad id', v = 1, session = '*', op = 'ping', ts = " .. os.time() .. " }")
+CH.exports = 0
 B.clock = 100
 M.run_loop(st, 5, 0)
-eq("invalid id: no response", FU.saves, 0)
+eq("invalid id: no response", CH.exports, 0)
+-- Malformed: the OTIO/JSON itself is unreadable, not just the Lua chunk inside it (loadfile is nil
+-- in the Scripts-menu host; ImportTimelineFromFile is the read, and CH.imports counts attempts).
 write_file(RQ, "return {")
-local real_loadfile = rawget(_G, "loadfile")
-local parses = 0
-rawset(_G, "loadfile", function(...) parses = parses + 1; return real_loadfile(...) end)
+CH.imports = 0
 B.clock = 200
 eq("malformed: loop continues", M.run_loop(st, 10, 0), "ticks")
-eq("malformed: no save", FU.saves, 0)
-eq("malformed: parsed once within the backoff", parses, 1)
+eq("malformed: no save", CH.exports, 0)
+eq("malformed: parsed once within the backoff", CH.imports, 1)
 B.clock = 201.5
 M.run_loop(st, 10, 0)
-eq("malformed: parsed again after 1 s", parses, 2)
-rawset(_G, "loadfile", real_loadfile)
+eq("malformed: parsed again after 1 s", CH.imports, 2)
 write_request({ id = "after-bad", op = "ping", session = "*" })
 B.clock = 203
 M.run_loop(st, 5, 0)
-rid = decode_resp(rlb("RLBResp"))
+rid = last_resp()
 eq("valid replacement handled", rid, "after-bad")
 remove_file(RQ)
 eq("deleted file: ticks", M.run_loop(st, 3, 0), "ticks")
 st = fresh_start()
 write_request({ id = "van1", op = "ping", session = "*" })
-local lf_real = rawget(_G, "loadfile")
-rawset(_G, "loadfile", function(path, ...) remove_file(path); return lf_real(path, ...) end)
+-- Simulates the server deleting next.otio between our file_exists check and the import actually
+-- reading it: the file is gone by the time load_request's caller re-checks, so no backoff is set.
+local import_real = mp_stub.ImportTimelineFromFile
+mp_stub.ImportTimelineFromFile = function(self, path, opts) remove_file(path); return import_real(self, path, opts) end
 B.clock = 300
 eq("vanish race: loop continues", M.run_loop(st, 3, 0), "ticks")
 eq("vanish race: no backoff", st.bad_until, 0)
-eq("vanish race: no save", FU.saves, 0)
-rawset(_G, "loadfile", lf_real)
+eq("vanish race: no save", CH.exports, 0)
+mp_stub.ImportTimelineFromFile = import_real
 write_request({ id = "van2", op = "ping", session = "*" })
 M.run_loop(st, 3, 0)
-rid = decode_resp(rlb("RLBResp"))
+rid = last_resp()
 eq("vanish race: next request answered at once", rid, "van2")
-FU.saves = 0
+CH.exports = 0
 write_request({ id = "e1", op = "run", session = st.session, code = 'error("bad")' })
 eq("erroring chunk: loop continues", M.run_loop(st, 5, 0), "ticks")
-rid, resp = decode_resp(rlb("RLBResp"))
+rid, resp = last_resp()
 check("erroring chunk: error envelope", rid == "e1" and resp.ok == false and resp.error:find("bad", 1, true) ~= nil, resp.error)
-eq("erroring chunk: saved", FU.saves, 1)
+eq("erroring chunk: saved", CH.exports, 1)
 write_request({ id = "mk", op = "run", session = st.session, max_kb = 2, code = 'return string.rep("z", 10000)' })
 M.run_loop(st, 5, 0)
-rid, resp = decode_resp(rlb("RLBResp"))
+rid, resp = last_resp()
 check("max_kb honoured", rid == "mk" and resp.truncated == true and resp.result_bytes == 10002, resp.result_bytes)
-check("max_kb size", #unhex(tostring(rlb("RLBResp")):match("^[^:]*:(.*)$")) <= 2048)
+check("max_kb size", type(st.resp_text) == "string" and #st.resp_text <= 2048, st.resp_text and #st.resp_text)
 RS.version_throws = true
-FU.saves = 0
+CH.exports = 0
 for i = 1, 3 do
   write_request({ id = "u" .. i, op = "run", session = st.session, code = 'error("x")' })
   local action = M.run_loop(st, 5, 0)
   if i < 3 then eq("strike " .. i, action, "ticks") else eq("strike 3: unreachable", action, "unreachable") end
 end
-eq("unreachable: only the three responses saved", FU.saves, 3)
+eq("unreachable: only the three responses saved", CH.exports, 3)
 RS.version_throws = false
 st = fresh_start()
 write_request({ id = "ok1", op = "run", session = st.session, code = "return 1" })
@@ -794,35 +911,36 @@ M.run_loop(st, 5, 0)
 eq("strikes reset on success", st.strikes, 0)
 write_request({ id = "st1", op = "stop", session = st.session })
 eq("stop returns", M.run_loop(st, 5, 0), "stopped")
-eq("stop: one save", FU.saves, 2)
-rid, resp = decode_resp(rlb("RLBResp"))
+eq("stop: one save", CH.exports, 2)
+rid, resp = last_resp()
 check("stop response", rid == "st1" and resp.ok == true and resp.op == "stop", resp.error)
-sess = session_table()
+sess = channel_body()
 check("session stopped", sess.state == "stopped" and sess.session == st.session and type(sess.stopped) == "number")
 st = fresh_start()
-local other_hex = M.hex('{"session":"other","state":"running"}')
-pset(PREFIX .. "RLBSession", other_hex)
+M.set_pref(st, M.OWNER_KEY, "other") -- simulates a newer loop already holding ownership
 write_request({ id = "st2", op = "stop", session = "*" })
 eq("guarded stop returns", M.run_loop(st, 5, 0), "stopped")
-eq("guarded stop: RLBSession untouched", rlb("RLBSession"), other_hex)
-rid = decode_resp(rlb("RLBResp"))
+local guarded_sess = channel_body()
+check("guarded stop: session left as this loop wrote it, not re-marked stopped",
+  guarded_sess and guarded_sess.session == st.session and guarded_sess.state == "running", guarded_sess and guarded_sess.state)
+rid = last_resp()
 eq("guarded stop: still answered", rid, "st2")
-eq("guarded stop: one save", FU.saves, 1)
+eq("guarded stop: one save", CH.exports, 1)
 
 ---------------------------------------------------------------------------
--- 18. the fake Fusion.prefs on disk
+-- 18. the exported rlb_channel.otio on disk
 ---------------------------------------------------------------------------
-group("on-disk prefs")
+group("on-disk channel")
 st = fresh_start()
 write_request({ id = "disk1", op = "run", session = st.session, code = 'return { s = "q\\"\\\\\\n\\té", n = { 1, 2 } }' })
 M.run_loop(st, 5, 0)
-local content = read_file(PREFS_FILE) or ""
-local on_disk = content:match('%f[%w]RLBResp = "([^"]*)"')
-check("RLBResp line found", on_disk ~= nil)
-local did, dresp = decode_resp(on_disk or "")
-eq("on-disk id", did, "disk1")
+local content = read_file(CHANNEL_PATH) or ""
+check("channel file is a valid OTIO-shaped JSON doc", dkjson.decode(content) ~= nil)
+check("marker named RLBSIG present", content:find('"' .. M.CHANNEL_MARKER .. '"', 1, true) ~= nil)
+local sess, dresp = channel_body()
+eq("on-disk id", dresp and dresp.id, "disk1")
 check("on-disk decodes", dresp and dresp.ok == true and dresp.result.s == 'q"\\\n\té' and dresp.result.n[2] == 2, dresp and dresp.result and dresp.result.s)
-check("session line found", content:match('%f[%w]RLBSession = "%x+"') ~= nil)
+check("session record found", sess and sess.session == st.session and sess.state == "running", sess and sess.state)
 
 ---------------------------------------------------------------------------
 -- Summary

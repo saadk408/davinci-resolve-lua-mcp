@@ -1,19 +1,30 @@
--- resolve_mcp_bridge v0.2.0
+-- resolve_mcp_bridge v0.4.0
 -- RLB_STATE_DIR=@@RLB_STATE_DIR@@
--- The in-Resolve half of davinci-resolve-lua-mcp (protocol v1). Launched from
--- Workspace > Scripts, it polls <state_dir>/next.lua, runs the chunk a request carries, and answers
--- through Fusion prefs (Global.ResolveLuaBridge.RLBResp = "<id>:<hex json>", one SavePrefs per
--- request; RLBSession once at start and on stop). The host facts it relies on are measured, not
--- documented by Blackmagic. It never exits the process, never deletes a file, never
--- touches prefs while idle, and has no dependencies. Loaded with the chunk argument
--- "RLB_BRIDGE_TESTING" (tests/lua, under fuscript) it returns its internals instead of looping.
+-- The in-Resolve half of davinci-resolve-lua-mcp (protocol v1): launched from Workspace > Scripts,
+-- imports <state_dir>/next.otio to read the request it carries, runs the chunk, answers through a
+-- dedicated, always-empty timeline (one marker, Note = hex JSON) exported to
+-- <state_dir>/rlb_channel.otio.
+-- Measured on Resolve 21.2.2 Windows free: fusion:SavePrefs (the 0.2.0 prefs channel) is nil on
+-- every alias, an unfixed upstream regression, fixed in 0.3.0 by the channel above; loadfile (and
+-- dofile, io, require, package, debug) is also nil in the Scripts-menu host, so 0.4.0 reads the
+-- request by importing next.otio as a timeline (MediaPool:ImportTimelineFromFile, which Resolve
+-- makes current; restored) and reading its marker back, instead of loadfile; load/loadstring still
+-- work and run the text exactly as before. Never exits the process, never deletes a file, no
+-- dependencies. "RLB_BRIDGE_TESTING" (tests/lua) returns its internals instead of looping.
 
 local MODE = ...
 
-local VERSION = "0.2.0"
+local VERSION = "0.4.0"
 local BRIDGE = "resolve_mcp_bridge v" .. VERSION
-local STATE_DIR_STAMP = [==[@@RLB_STATE_DIR@@]==] -- server-stamped at copy time; long bracket: quotes are safe
+local STATE_DIR_STAMP = [==[@@RLB_STATE_DIR@@]==] -- stamped at copy time; long bracket: quotes are safe
 local PREFIX = "Global.ResolveLuaBridge."
+local OWNER_KEY = "RLBOwner"            -- in-memory SetPrefs/GetPrefs guard, see "Ownership guard" below
+local CHANNEL_TIMELINE = "RLB_channel"  -- dedicated, always-empty timeline; never shown to the user as work
+local CHANNEL_FRAME, CHANNEL_COLOR, CHANNEL_MARKER = 0, "Blue", "RLBSIG"
+local CHANNEL_FILE = "rlb_channel.otio"
+local REQUEST_FILE = "next.otio"
+local REQUEST_MARKER = "RLBREQ"
+local REQUEST_IMPORT_NAME = "RLB_req_import" -- the imported timeline's name; deleted right after reading it
 local TICK = 0.05                              -- seconds between bmd.fileexists polls
 local STALE_S = 120                            -- requests older than this get an error response
 local MAX_KB_DEFAULT, MAX_KB_CEILING = 64, 192 -- response JSON cap (before hex), per request
@@ -21,35 +32,27 @@ local PRINT_MAX_LINES, PRINT_MAX_BYTES, PRINT_LINE_MAX = 200, 16384, 2048
 local ERROR_MAX = 4096
 local DEPTH_MAX = 16
 local SAVE_RETRIES = 5
-local BAD_FILE_BACKOFF_S = 1                   -- re-parse an unreadable request at most this often
-local DIAG_KEYS = { "RLBDiag", "RLBDiagPrev", "RLBMem", "RLBLoop",
-                    "RLBProbeHex", "RLBProbeEsc", "RLBProbe64K", "RLBProbe512K" }
+local BAD_FILE_BACKOFF_S = 1 -- re-parse an unreadable request at most this often
 
 -- Primitives ------------------------------------------------------------------------------------
-
 local function tos(v)
-  local ok, s = pcall(tostring, v)
-  if ok and type(s) == "string" then return s end
+  local ok, s = pcall(tostring, v); if ok and type(s) == "string" then return s end
   return "<" .. type(v) .. ">"
 end
 
--- Global read that survives the metatable on _G; the only way `debug` is reached.
-local function gread(name)
+local function gread(name) -- global read that survives the _G metatable; the only way `debug` is reached
   local ok, v = pcall(function() return _G[name] end)
   if ok then return v end
 end
 
 local function bmd_call(name, ...)
-  if type(bmd) == "table" and type(bmd[name]) == "function" then
-    local ok, v = pcall(bmd[name], ...)
-    if ok then return v end
-  end
-  return nil
+  if type(bmd) ~= "table" or type(bmd[name]) ~= "function" then return nil end
+  local ok, v = pcall(bmd[name], ...)
+  if ok then return v end
 end
 
 local function now()
-  local t = bmd_call("gettime")
-  if type(t) == "number" then return t end
+  local t = bmd_call("gettime"); if type(t) == "number" then return t end
   return os.clock()
 end
 local function wall() local ok, t = pcall(os.time); return (ok and type(t) == "number") and t or 0 end
@@ -57,21 +60,19 @@ local function wait(s) bmd_call("wait", s) end
 local function file_exists(path) return bmd_call("fileexists", path) == true end
 local function ms_since(t0) return math.floor((now() - t0) * 1000 + 0.5) end
 local function pack(...) return { n = select("#", ...), ... } end
-
 local function clamp(n, lo, hi) if n ~= n or n < lo then return lo elseif n > hi then return hi end return n end
 
--- obj:method() under pcall; the value only if it is a string (API probes and health checks).
-local function call_string(obj, method)
+local function call_string(obj, method) -- obj:method() under pcall, kept only if it is a string
   local ok, v = pcall(function() return obj[method](obj) end)
   if ok and type(v) == "string" then return v end
   return nil
 end
 
 -- Encoders: hex and JSON ----------------------------------------------------------------------
-
 local HEX = {}
 for i = 0, 255 do HEX[string.char(i)] = string.format("%02x", i) end
 local function hex(s) return (s:gsub(".", HEX)) end
+local function unhex(s) return (s:gsub("%x%x", function(h) return string.char(tonumber(h, 16)) end)) end
 
 local function json_string(s)
   local out = s:gsub('[%c"\\]', function(c)
@@ -152,11 +153,10 @@ end
 local function json(v) return json_value(v, 0, {}) end
 
 -- Response envelope and size cap --------------------------------------------------------------
-
 local ENVELOPE_KEYS = { "ms", "truncated", "result_bytes", "prints_dropped", "extra_returns", "error", "prints" }
 
--- Assembled by hand so the result is encoded once, a nil result still reads "result":null,
--- and the key order is fixed: v, id, session, op, ok, <optional fields>, result, bridge.
+-- Hand-assembled: the result is encoded once, a nil result still reads "result":null, and the
+-- key order is fixed: v, id, session, op, ok, <optional fields>, result, bridge.
 local function envelope_json(f, result_json)
   local parts = {
     '"v":1',
@@ -181,8 +181,7 @@ local function envelope_json(f, result_json)
   return "{" .. table.concat(parts, ",") .. "}"
 end
 
--- Back a cut position off UTF-8 continuation bytes so a preview never splits a character.
-local function utf8_cut(s, cut)
+local function utf8_cut(s, cut) -- back a cut off UTF-8 continuation bytes so a preview never splits a character
   while cut > 0 and cut < #s do
     local b = s:byte(cut + 1)
     if b < 0x80 or b >= 0xC0 then break end
@@ -191,9 +190,8 @@ local function utf8_cut(s, cut)
   return cut
 end
 
--- Returns the envelope JSON, at most max_kb KB. Over the cap the result becomes a string
--- preview of its own JSON (truncated = true, result_bytes = full size); then prints go; then
--- the error text is cut. Escaping only inflates, so the loop converges in a few rounds.
+-- Envelope JSON, at most max_kb KB. Over the cap the result becomes a string preview of its own
+-- JSON (truncated = true, result_bytes = full size), then prints go, then the error text is cut.
 local function fit_response(f, result, max_kb)
   local max = clamp(tonumber(max_kb) or MAX_KB_DEFAULT, 1, MAX_KB_CEILING) * 1024
   local okj, rj = pcall(json, result)
@@ -210,8 +208,7 @@ local function fit_response(f, result, max_kb)
     local preview = json_string(rj:sub(1, cut))
     s = envelope_json(f, preview)
     if #s <= max then return s end
-    -- Shrink in proportion to the escaped size, so quote-heavy results still fill the budget.
-    local budget = max - (#s - #preview) - 16
+    local budget = max - (#s - #preview) - 16 -- shrink in proportion to the escaped size
     local next_cut = math.floor(cut * budget / #preview)
     cut = (next_cut < cut) and next_cut or (cut - 1)
   end
@@ -224,7 +221,6 @@ local function fit_response(f, result, max_kb)
 end
 
 -- print capture ---------------------------------------------------------------------------------
-
 local function new_capture()
   local st = { prints = {}, dropped = 0, bytes = 0 }
   st.print = function(...)
@@ -244,31 +240,27 @@ local function new_capture()
 end
 
 -- Acquiring resolve, fusion and the state directory -------------------------------------------
-
 local function is_api_object(obj) return type(obj) == "userdata" or type(obj) == "table" end
 
 local function has_method(obj, name)
-  local ok, t = pcall(function() return type(obj[name]) end)
-  return ok and t == "function"
+  local ok, t = pcall(function() return type(obj[name]) end); return ok and t == "function"
 end
 
--- Plain global first (a metatable on _G would hide it from rawget), then Resolve() as the
--- shipped examples do, then bmd.scriptapp. An object counts only if GetProductName answers.
+-- Plain global first (Resolve() as the shipped examples do, then bmd.scriptapp); accepted only
+-- if GetProductName answers.
 local function acquire_resolve()
   local function accept(obj, source)
     if is_api_object(obj) and call_string(obj, "GetProductName") then return obj, source end
     return nil
   end
-  local r, src = accept(gread("resolve"), "global")
-  if r then return r, src end
+  local r, src = accept(gread("resolve"), "global"); if r then return r, src end
   local Rf = gread("Resolve")
   if type(Rf) == "function" then
     local ok, v = pcall(Rf)
     if ok then r, src = accept(v, "Resolve()") end
     if r then return r, src end
   end
-  r, src = accept(bmd_call("scriptapp", "Resolve"), "bmd.scriptapp")
-  if r then return r, src end
+  r, src = accept(bmd_call("scriptapp", "Resolve"), "bmd.scriptapp"); if r then return r, src end
   return nil, "no resolve object (global, Resolve() and bmd.scriptapp all failed)"
 end
 
@@ -286,13 +278,12 @@ local function acquire_fusion(resolve)
   return nil, "no fusion object with SetPrefs"
 end
 
--- Lua never expands "~": stamp > RLB_STATE_DIR env > HOME > USERPROFILE (Windows; HOME is unset there)
--- > the home prefix of MapPath("Profile:") ("<home>/Library/" on macOS, "<home>[/\]AppData[/\]" on Windows).
+-- Lua never expands "~": stamp > RLB_STATE_DIR env > HOME > USERPROFILE (Windows; HOME unset there)
+-- > home prefix of MapPath("Profile:") ("<home>/Library/" macOS, "<home>[/\]AppData[/\]" Windows).
 local function resolve_state_dir(stamp, getenv, mappath)
   local function strip(p) return (p:gsub("[/\\]+$", "")) end
   if type(stamp) == "string" and #stamp > 0 and stamp:sub(1, 2) ~= "@@" then return strip(stamp), "stamp" end
-  local env = getenv and getenv("RLB_STATE_DIR")
-  if type(env) == "string" and #env > 0 then return strip(env), "env" end
+  local env = getenv and getenv("RLB_STATE_DIR"); if type(env) == "string" and #env > 0 then return strip(env), "env" end
   local home = getenv and getenv("HOME")
   if type(home) == "string" and #home > 0 then return strip(home) .. "/.davinci-resolve-lua-mcp", "HOME" end
   local prof = getenv and getenv("USERPROFILE")
@@ -307,22 +298,34 @@ local function resolve_state_dir(stamp, getenv, mappath)
 end
 
 -- Requests --------------------------------------------------------------------------------------
-
--- loadfile + call under pcall, in an empty environment: a request is `return { ... }` and
--- needs no globals, so a tampered file cannot reach _G. Returns the table or nil, error.
-local function load_request(path)
-  local okl, chunk, lerr = pcall(loadfile, path)
-  if not okl then return nil, "loadfile threw: " .. tos(chunk) end
-  if type(chunk) ~= "function" then return nil, "loadfile: " .. tos(lerr) end
+-- loadfile is nil in the Scripts-menu host (measured on Resolve 21.2.2 Windows free, alongside
+-- SavePrefs): the request is read by importing it as a timeline instead, the same mirror operation
+-- Export is for the response channel. Import makes the result current, so the caller's current
+-- timeline is restored around it; the imported timeline is deleted once its marker is read. The
+-- extracted text still runs the same way: load + call under pcall in an empty environment, a
+-- request is `return { ... }` and needs no globals, so a tampered file cannot reach _G.
+local function load_request(st, path)
+  if st.project == nil or st.media_pool == nil then return nil, "no project or media pool" end
+  local okprev, prev = pcall(function() return st.project:GetCurrentTimeline() end)
+  local okimp, tl = pcall(function()
+    return st.media_pool:ImportTimelineFromFile(path, { timelineName = REQUEST_IMPORT_NAME, importSourceClips = false, setProjectSettings = false })
+  end)
+  if okprev and prev ~= nil then pcall(function() return st.project:SetCurrentTimeline(prev) end) end
+  if not okimp or tl == nil then return nil, "import: " .. tos(tl) end
+  local okgm, markers = pcall(function() return tl:GetMarkers() end)
+  local note = okgm and type(markers) == "table" and markers[0] and markers[0].note or nil
+  pcall(function() return st.media_pool:DeleteTimelines({ tl }) end)
+  if type(note) ~= "string" then return nil, "no request marker" end
+  local okh, text = pcall(unhex, note); if not okh then return nil, "unhex: " .. tos(text) end
+  local okl, chunk, lerr = pcall(load, text); if not okl then return nil, "load threw: " .. tos(chunk) end
+  if type(chunk) ~= "function" then return nil, "load: " .. tos(lerr) end
   if type(setfenv) == "function" then pcall(setfenv, chunk, {}) end
-  local okc, req = pcall(chunk)
-  if not okc then return nil, "request chunk error: " .. tos(req) end
+  local okc, req = pcall(chunk); if not okc then return nil, "request chunk error: " .. tos(req) end
   if type(req) ~= "table" then return nil, "request did not return a table (" .. type(req) .. ")" end
   return req
 end
 
--- The id is spliced raw into the RLBResp line the server matches with a regex.
-local function valid_id(id)
+local function valid_id(id) -- spliced raw into the channel's JSON; the server matches it with a regex
   return type(id) == "string" and #id > 0 and #id <= 64 and id:match("^[%w%-_]+$") ~= nil
 end
 
@@ -346,9 +349,7 @@ local function request_max_kb(req)
 end
 
 -- Running a chunk -------------------------------------------------------------------------------
-
--- Globals the chunk assigns land in this table; reads fall through to _G.
-local function make_env(st, cap)
+local function make_env(st, cap) -- globals the chunk assigns land here; reads fall through to _G
   return setmetatable({ print = cap, resolve = st.resolve, fusion = st.fusion, fu = st.fusion, app = st.fusion },
                       { __index = _G })
 end
@@ -358,16 +359,12 @@ local function run_chunk(st, code)
   local cap = new_capture()
   r.prints = cap.prints
   local fn, lerr = loadstring(code, "=request")
-  if not fn then
-    r.error = "loadstring: " .. tos(lerr)
-    return r
-  end
+  if not fn then r.error = "loadstring: " .. tos(lerr); return r end
   if type(setfenv) == "function" then setfenv(fn, make_env(st, cap.print)) end
-  local handler = function(e) if type(e) == "table" then return e end return tos(e) end   -- keep table errors
+  local handler = function(e) if type(e) == "table" then return e end return tos(e) end -- keep table errors
   local dbg = gread("debug")
   if type(dbg) == "table" and type(dbg.traceback) == "function" then handler = dbg.traceback end
-  -- Functions the chunk builds with loadstring inherit _G, so swap _G.print as well (measured).
-  local orig_print = rawget(_G, "print")
+  local orig_print = rawget(_G, "print") -- loadstring'd functions inherit _G, so swap _G.print too (measured)
   rawset(_G, "print", cap.print)
   local t0 = now()
   local res = pack(xpcall(function() return fn() end, handler))
@@ -384,54 +381,86 @@ local function run_chunk(st, code)
   return r
 end
 
--- Prefs: the only SetPrefs / SavePrefs call sites ---------------------------------------------
-
+-- Ownership guard and the channel ---------------------------------------------------------------
+-- SetPrefs/GetPrefs stay in-memory only: SavePrefs is nil on every Fusion alias, measured on
+-- Resolve 21.2.2. OWNER_KEY exists only so a dying loop never re-marks a session a newer loop
+-- already owns as "stopped"; never saved, never read back across a Resolve restart.
 local function set_pref(st, key, value)
-  local F = st.fusion
-  local ok, err = pcall(function() return F:SetPrefs(PREFIX .. key, value) end)
+  local ok, err = pcall(function() return st.fusion:SetPrefs(PREFIX .. key, value) end)
   if not ok then return false, tos(err) end
   return true
 end
 
--- SavePrefs returns nil on success; a throw or an explicit false is a failure. Resolve may be
--- writing the file itself, so retry a few times.
-local function save_prefs(st)
-  local F = st.fusion
-  local t0 = now()
-  local last
-  for attempt = 1, SAVE_RETRIES do
-    local ok, ret = pcall(function() return F:SavePrefs() end)
-    if ok and ret ~= false then return true, attempt, ms_since(t0) end
-    last = ok and "returned false" or tos(ret)
-    wait(0.05)
-  end
-  return false, SAVE_RETRIES, ms_since(t0), last
+local function get_pref(st, key)
+  local ok, v = pcall(function() return st.fusion:GetPrefs(PREFIX .. key) end)
+  if ok then return v end
 end
 
-local function session_json(st, state, extra)
+local function session_text(st, state, extra)
   local t = {
     v = 1, session = st.session, pid = st.pid, started = st.started, product = st.product,
     version = st.version, profile = st.profile, state = state, bridge = BRIDGE,
     state_dir = st.state_dir, state_dir_source = st.state_dir_source,
   }
   if extra then for k, v in pairs(extra) do t[k] = v end end
-  return hex(json(t))
+  return json(t)
 end
 
--- Sets RLBResp (no save). If SetPrefs throws, try once with a minimal error envelope.
-local function set_response(st, id, text)
-  local ok, err = set_pref(st, "RLBResp", id .. ":" .. hex(text))
-  if ok then return true end
-  local minimal = envelope_json({ id = id, session = st.session, ok = false, error = "SetPrefs: " .. tos(err) }, "null")
-  ok = set_pref(st, "RLBResp", id .. ":" .. hex(minimal))
-  if not ok then return false, "SetPrefs failed twice" end
-  return true, "minimal"
+-- Finds "RLB_channel" among the project's timelines, or creates it (which makes it current, so
+-- the previously-current timeline is restored at once). Fixed forever: one marker, no clips. Also
+-- returns project and media_pool, kept on st and reused by load_request to read the request file.
+local function acquire_channel(resolve)
+  local okpm, pm = pcall(function() return resolve:GetProjectManager() end)
+  if not okpm or pm == nil then return nil, nil, nil, "no project manager" end
+  local okp, project = pcall(function() return pm:GetCurrentProject() end)
+  if not okp or project == nil then return nil, nil, nil, "no current project" end
+  local okmp, mp = pcall(function() return project:GetMediaPool() end)
+  if not okmp or mp == nil then return nil, nil, nil, "no media pool" end
+  local okn, count = pcall(function() return project:GetTimelineCount() end)
+  if okn and type(count) == "number" then
+    for i = 1, count do
+      local okt, tl = pcall(function() return project:GetTimelineByIndex(i) end)
+      if okt and tl ~= nil and call_string(tl, "GetName") == CHANNEL_TIMELINE then return tl, project, mp end
+    end
+  end
+  local okprev, prev = pcall(function() return project:GetCurrentTimeline() end)
+  local okc, created = pcall(function() return mp:CreateEmptyTimeline(CHANNEL_TIMELINE) end)
+  if not okc or created == nil then return nil, nil, nil, "cannot create channel timeline: " .. tos(created) end
+  if okprev and prev ~= nil then pcall(function() return project:SetCurrentTimeline(prev) end) end
+  return created, project, mp
+end
+
+local function channel_text(st)
+  return '{"session":' .. (st.session_text or "null") .. ',"resp":' .. (st.resp_text or "null") .. '}'
+end
+
+-- The one write: replace the marker, export OTIO. Note = hex(JSON) so quotes, backslashes, line
+-- breaks and UTF-8 round-trip through OTIO's own JSON escaping without a second encoding.
+local function write_channel_once(st)
+  local tl = st.channel_tl
+  if tl == nil then return false, "no channel timeline" end
+  pcall(function() return tl:DeleteMarkerAtFrame(CHANNEL_FRAME) end)
+  local okm, errm = pcall(function() return tl:AddMarker(CHANNEL_FRAME, CHANNEL_COLOR, CHANNEL_MARKER, hex(channel_text(st)), 1) end)
+  if not okm or errm ~= true then return false, "AddMarker: " .. tos(errm) end
+  local okx, resx = pcall(function() return tl:Export(st.channel_path, st.resolve.EXPORT_OTIO, st.resolve.EXPORT_NONE) end)
+  if not okx or resx ~= true then return false, "Export: " .. tos(resx) end
+  return true
+end
+
+local function save_channel(st) -- retried like the old SavePrefs call: Resolve could be busy
+  local t0 = now()
+  local last
+  for attempt = 1, SAVE_RETRIES do
+    local ok, err = write_channel_once(st)
+    if ok then return true, attempt, ms_since(t0) end
+    last = err
+    wait(0.05)
+  end
+  return false, SAVE_RETRIES, ms_since(t0), last
 end
 
 -- Request handling and the loop ---------------------------------------------------------------
-
--- Returns the envelope fields and the result value for a validated, fresh request.
-local function handle_request(st, req)
+local function handle_request(st, req) -- envelope fields and the result value for a validated, fresh request
   local f = { id = req.id, session = st.session, op = req.op }
   if req.op == "ping" then
     f.ok = true
@@ -448,10 +477,9 @@ local function handle_request(st, req)
   return f, r.result
 end
 
--- One new request (id already recorded). Returns "takeover", "stopped", "unreachable" or nil.
-local function dispatch(st, req)
+local function dispatch(st, req) -- one new request; returns "takeover", "stopped", "unreachable" or nil
   if type(req.session) == "string" and req.session ~= "*" and req.session ~= st.session then
-    return "takeover"   -- a newer loop owns the slot; leave without touching prefs
+    return "takeover" -- a newer loop owns the slot; leave without touching the channel
   end
   local ok, err = validate_request(req)
   if ok and req.op == "run" and req.session ~= st.session then
@@ -470,20 +498,16 @@ local function dispatch(st, req)
     f, result = handle_request(st, req)
     text = fit_response(f, result, request_max_kb(req))
   end
-  set_response(st, req.id, text)
+  st.resp_text = text
   if ok and req.op == "stop" then
-    -- Only mark the session stopped if RLBSession is still ours (a newer loop may own it).
-    local okg, cur = pcall(function() return st.fusion:GetPrefs(PREFIX .. "RLBSession") end)
-    if okg and (cur == nil or cur == "" or cur == st.session_hex) then
-      set_pref(st, "RLBSession", session_json(st, "stopped", { stopped = wall() }))
-    end
-    save_prefs(st)
+    local cur = get_pref(st, OWNER_KEY) -- only mark stopped if still the owner (a newer loop may hold OWNER_KEY)
+    if cur == nil or cur == st.session then st.session_text = session_text(st, "stopped", { stopped = wall() }) end
+    save_channel(st)
     return "stopped"
   end
-  save_prefs(st)
+  save_channel(st)
   if ok and req.op == "run" and not f.ok then
-    -- Cheap health check only after a failed run: three strikes and the API is gone.
-    st.strikes = call_string(st.resolve, "GetVersionString") and 0 or st.strikes + 1
+    st.strikes = call_string(st.resolve, "GetVersionString") and 0 or st.strikes + 1 -- three strikes: API is gone
     if st.strikes >= 3 then return "unreachable" end
   elseif ok then
     st.strikes = 0
@@ -491,8 +515,8 @@ local function dispatch(st, req)
   return nil
 end
 
--- Acquires the objects, records a pre-existing request so it is never run, and writes the
--- one RLBSession save. opts (tests only): resolve, fusion, state_dir, getenv.
+-- Acquires the objects and the channel, records a pre-existing request so it is never run, and
+-- writes the start-up channel save. opts (tests only): resolve, fusion, channel_tl, state_dir, getenv.
 local function start(opts)
   opts = opts or {}
   local st = { started = wall(), bad_until = 0, strikes = 0 }
@@ -519,30 +543,33 @@ local function start(opts)
   else
     st.state_dir, st.state_dir_source = resolve_state_dir(STATE_DIR_STAMP, getenv, mappath)
   end
-  local fatal = (st.resolve == nil and st.resolve_source) or (st.state_dir == nil and st.state_dir_source) or nil
-  if fatal then
-    set_pref(st, "RLBSession", session_json(st, "error", { error = fatal }))
-    save_prefs(st)
-    return nil, fatal
+  st.channel_tl, st.project, st.media_pool = opts.channel_tl, opts.project, opts.media_pool
+  if st.channel_tl == nil and st.resolve ~= nil then
+    st.channel_tl, st.project, st.media_pool, st.channel_err = acquire_channel(st.resolve)
   end
-  st.req_path = st.state_dir .. "/next.lua"
+  -- A fatal condition here cannot be reported: the channel needs both resolve and state_dir, so
+  -- whichever is missing also blocks reporting the failure; resolve_status sees "never_started".
+  local fatal = (st.resolve == nil and st.resolve_source)
+    or (st.state_dir == nil and st.state_dir_source)
+    or (st.channel_tl == nil and ("no response channel: " .. tos(st.channel_err)))
+    or nil
+  if fatal then return nil, fatal end
+  st.channel_path = st.state_dir .. "/" .. CHANNEL_FILE
+  st.req_path = st.state_dir .. "/" .. REQUEST_FILE
   if file_exists(st.req_path) then
-    local req = load_request(st.req_path)
+    local req = load_request(st, st.req_path)
     if type(req) == "table" and valid_id(req.id) then st.last_id = req.id
     else st.bad_until = now() + BAD_FILE_BACKOFF_S end
   end
-  st.session_hex = session_json(st, "running")
-  set_pref(st, "RLBSession", st.session_hex)
-  for i = 1, #DIAG_KEYS do set_pref(st, DIAG_KEYS[i], "") end
-  set_pref(st, "RLBResp", "")
-  local ok, attempts, ms, err = save_prefs(st)
+  set_pref(st, OWNER_KEY, st.session)
+  st.session_text = session_text(st, "running")
+  local ok, attempts, ms, err = save_channel(st)
   st.start_save = { ok = ok, attempts = attempts, ms = ms, error = err }
-  st.session_saved = ok   -- when false, run_loop retries the save once a second until it lands
+  st.session_saved = ok -- when false, run_loop retries the save once a second until it lands
   return st
 end
 
--- Polls until stop, takeover or an unreachable API. max_ticks and tick are for tests.
-local function run_loop(st, max_ticks, tick)
+local function run_loop(st, max_ticks, tick) -- polls until stop, takeover or an unreachable API
   tick = tick or TICK
   local ticks = 0
   while true do
@@ -550,15 +577,14 @@ local function run_loop(st, max_ticks, tick)
     ticks = ticks + 1
     wait(tick)
     if not st.session_saved and now() >= (st.session_retry_at or 0) then
-      -- The start save failed every attempt (Resolve was writing prefs): finish it, once a second.
-      st.session_saved = save_prefs(st)
+      st.session_saved = save_channel(st)
       st.start_save.retries = (st.start_save.retries or 0) + 1
       if not st.session_saved then st.session_retry_at = now() + 1 end
     end
     if file_exists(st.req_path) and now() >= st.bad_until then
-      local req, lerr = load_request(st.req_path)
+      local req, lerr = load_request(st, st.req_path)
       if req == nil or not valid_id(req.id) then
-        if file_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
+        if file_exists(st.req_path) then -- still there: unreadable, not just deleted by the server
           st.bad_until = now() + BAD_FILE_BACKOFF_S
           st.last_error = lerr or "invalid request id"
         end
@@ -577,18 +603,18 @@ local function main()
 end
 
 local M = {
-  VERSION = VERSION, BRIDGE = BRIDGE, PREFIX = PREFIX, STATE_DIR_STAMP = STATE_DIR_STAMP, TICK = TICK,
+  VERSION = VERSION, BRIDGE = BRIDGE, PREFIX = PREFIX, STATE_DIR_STAMP = STATE_DIR_STAMP, TICK = TICK, OWNER_KEY = OWNER_KEY,
+  CHANNEL_TIMELINE = CHANNEL_TIMELINE, CHANNEL_FRAME = CHANNEL_FRAME, CHANNEL_COLOR = CHANNEL_COLOR, CHANNEL_MARKER = CHANNEL_MARKER,
+  CHANNEL_FILE = CHANNEL_FILE, REQUEST_FILE = REQUEST_FILE, REQUEST_MARKER = REQUEST_MARKER, REQUEST_IMPORT_NAME = REQUEST_IMPORT_NAME,
   STALE_S = STALE_S, MAX_KB_DEFAULT = MAX_KB_DEFAULT, MAX_KB_CEILING = MAX_KB_CEILING,
-  PRINT_MAX_LINES = PRINT_MAX_LINES, PRINT_MAX_BYTES = PRINT_MAX_BYTES, PRINT_LINE_MAX = PRINT_LINE_MAX,
-  ERROR_MAX = ERROR_MAX, DEPTH_MAX = DEPTH_MAX, SAVE_RETRIES = SAVE_RETRIES,
-  BAD_FILE_BACKOFF_S = BAD_FILE_BACKOFF_S, DIAG_KEYS = DIAG_KEYS,
-  hex = hex, json = json, array_shape = array_shape, envelope_json = envelope_json, fit_response = fit_response,
-  new_capture = new_capture, acquire_resolve = acquire_resolve, acquire_fusion = acquire_fusion,
-  resolve_state_dir = resolve_state_dir, load_request = load_request, valid_id = valid_id,
-  validate_request = validate_request, request_max_kb = request_max_kb, make_env = make_env,
-  run_chunk = run_chunk, set_pref = set_pref, save_prefs = save_prefs, session_json = session_json,
-  set_response = set_response, handle_request = handle_request, dispatch = dispatch, start = start,
-  run_loop = run_loop, main = main,
+  PRINT_MAX_LINES = PRINT_MAX_LINES, PRINT_MAX_BYTES = PRINT_MAX_BYTES, PRINT_LINE_MAX = PRINT_LINE_MAX, ERROR_MAX = ERROR_MAX,
+  DEPTH_MAX = DEPTH_MAX, SAVE_RETRIES = SAVE_RETRIES, BAD_FILE_BACKOFF_S = BAD_FILE_BACKOFF_S, hex = hex, unhex = unhex, json = json,
+  array_shape = array_shape, envelope_json = envelope_json, fit_response = fit_response, new_capture = new_capture,
+  acquire_resolve = acquire_resolve, acquire_fusion = acquire_fusion, resolve_state_dir = resolve_state_dir,
+  load_request = load_request, valid_id = valid_id, validate_request = validate_request, request_max_kb = request_max_kb,
+  make_env = make_env, run_chunk = run_chunk, set_pref = set_pref, get_pref = get_pref, session_text = session_text,
+  acquire_channel = acquire_channel, channel_text = channel_text, write_channel_once = write_channel_once,
+  save_channel = save_channel, handle_request = handle_request, dispatch = dispatch, start = start, run_loop = run_loop, main = main,
 }
 
 if MODE == "RLB_BRIDGE_TESTING" then return M end

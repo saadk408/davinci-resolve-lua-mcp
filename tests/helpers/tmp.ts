@@ -1,5 +1,5 @@
-// Temp directories for the Node tests: a state dir, a prefs profiles dir, a docs dir and a
-// scripts dir per test, removed afterwards. Nothing under ~/Library or /Library is ever touched.
+// Temp directories for the Node tests: a state dir, a docs dir and a scripts dir per test,
+// removed afterwards. Nothing under ~/Library or /Library is ever touched.
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -7,7 +7,6 @@ import * as path from 'node:path';
 export interface TempDirs {
   root: string;
   stateDir: string;
-  prefsDir: string;
   docsDir: string;
   scriptsDir: string;
   cleanup(): Promise<void>;
@@ -17,7 +16,6 @@ export async function makeTempDirs(prefix = 'rlb-test-'): Promise<TempDirs> {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
   const dirs = {
     stateDir: path.join(root, 'state'),
-    prefsDir: path.join(root, 'Profiles'),
     docsDir: path.join(root, 'docs'),
     scriptsDir: path.join(root, 'Utility'),
   };

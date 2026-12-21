@@ -126,7 +126,6 @@ export async function main(options: MainOptions = {}): Promise<MainHandle> {
 
   const client = new BridgeClient({
     stateDir: config.stateDir,
-    prefsDir: config.prefsDir,
     maxResponseKb: config.maxResponseKb,
     logger: log,
     pid: proc.pid,

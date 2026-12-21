@@ -1,14 +1,18 @@
-// A fake of the in-Resolve bridge for the Node tests: polls `<stateDir>/next.lua`, parses the
-// exact request text the server writes, and answers by rewriting a Fusion.prefs in Fusion's
-// on-disk format (tabs, hash-like key order, trailing commas, hostile values in unrelated keys)
-// via tmp + rename, so every save is a new inode, like Resolve's. It reproduces the bridge
-// behaviours the server can observe (id de-duplication, one save for stop with state "stopped",
-// error envelopes with result null and prints) and offers failure modes for the protocol tests.
+// A fake of the in-Resolve bridge for the Node tests: polls `<stateDir>/next.otio`, extracts and
+// parses the exact request text the server hex-encoded into its RLBREQ marker (what the real
+// bridge gets back from ImportTimelineFromFile, since loadfile is nil in the Scripts-menu host),
+// and answers by rewriting `<stateDir>/rlb_channel.otio` (a marker named RLBSIG on one track, its
+// Note the hex of the combined `{session, resp}` body) via tmp + rename, like the real bridge's
+// Export. It reproduces the bridge behaviours the server can observe (id de-duplication, one write
+// for stop with state "stopped", error envelopes with result null and prints) and offers failure
+// modes for the protocol tests.
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { retryTransient } from '../../src/protocol.js';
+import { CHANNEL_FILE_NAME, CHANNEL_MARKER_NAME, decodeHex, extractMarkerNoteHex } from '../../src/channel.js';
+import { REQUEST_MARKER_NAME } from '../../src/requestOtio.js';
 
-export const BRIDGE_TAG = 'resolve_mcp_bridge v0.2.0';
+export const BRIDGE_TAG = 'resolve_mcp_bridge v0.4.0';
 
 export interface ParsedRequest {
   v: number;
@@ -61,11 +65,10 @@ export interface FakeResponse {
 
 export type Responder = (req: ParsedRequest) => FakeResponse | Promise<FakeResponse>;
 
-export type FakeMode = 'normal' | 'silent' | 'late' | 'garbage_hex' | 'garbage_json' | 'half_written' | 'wrong_id';
+export type FakeMode = 'normal' | 'silent' | 'late' | 'garbage_hex' | 'garbage_json' | 'bad_envelope' | 'half_written' | 'wrong_id';
 
 export interface FakeBridgeOptions {
   stateDir: string;
-  prefsDir: string;
   session?: string;
   pid?: number;
   state?: 'running' | 'stopped' | 'error';
@@ -78,18 +81,18 @@ export interface FakeBridgeOptions {
   lateMs?: number;
   profile?: string;
   pollMs?: number;
-  /** The bridge's own idea of its state dir, written into RLBSession. */
+  /** The bridge's own idea of its state dir, written into the session record. */
   bridgeStateDir?: string;
 }
 
 export interface FakeBridge {
   readonly session: string;
-  readonly prefsPath: string;
+  readonly channelPath: string;
   readonly requests: ParsedRequest[];
-  /** Rewrite the prefs file with the current session record (and no response). */
+  /** Rewrite the channel with the current session record (and no response). */
   writeSession(state?: 'running' | 'stopped' | 'error', extra?: Record<string, unknown>): Promise<void>;
-  /** Write a raw RLBResp value (tests for malformed bodies). */
-  writeRaw(respValue: string, opts?: { unterminated?: boolean }): Promise<void>;
+  /** Write a raw Note value (tests for malformed bodies); `undefined` removes the marker entirely. */
+  writeRaw(noteValue: string | undefined, opts?: { truncateFile?: boolean }): Promise<void>;
   stop(): void;
 }
 
@@ -97,57 +100,36 @@ export function hex(s: string): string {
   return Buffer.from(s, 'utf8').toString('hex');
 }
 
-function sortedJson(obj: Record<string, unknown>): string {
-  const sorted: Record<string, unknown> = {};
-  for (const k of Object.keys(obj).sort()) if (obj[k] !== undefined) sorted[k] = obj[k];
-  return JSON.stringify(sorted);
-}
-
-/** Fusion's string escaping on disk: only `\"`, `\\` and `\n`; tabs and UTF-8 stay raw. */
-function luaStr(s: string): string {
-  return `"${s.replace(/[\\"\n]/g, (c) => ({ '\\': '\\\\', '"': '\\"', '\n': '\\n' })[c] ?? c)}"`;
-}
-
-/** A Fusion.prefs body in Fusion's format with our keys in a hash-like order. */
-export function renderPrefs(values: Record<string, string>, opts: { unterminated?: boolean } = {}): string {
-  const keys = ['RLBDiagPrev', 'RLBRespX', 'RLBSession', 'RLBProbeEsc', 'RLBResp', 'RLBDiag', 'RLBMem'];
-  const all: Record<string, string> = {
-    RLBDiagPrev: '',
-    RLBRespX: 'near:6d697373',
-    RLBProbeEsc: 'plus+slash/eq= dq" sq\' bs\\ nl\n tab\t brackets]] dashes-- utf8 é 日本 end',
-    RLBDiag: '7b7d',
-    RLBMem: 'r2:pid54049:41262d6a-3b88-4c8f-8f50-7f0a1063a4dc',
-    ...values,
+/** An OTIO document with, at most, one RLBSIG marker carrying `note` in its Resolve_OTIO.Note. */
+export function renderOtio(note: string | undefined, opts: { truncateFile?: boolean } = {}): string {
+  const markers =
+    note === undefined
+      ? []
+      : [
+          {
+            OTIO_SCHEMA: 'Marker.2',
+            metadata: { Resolve_OTIO: { Keywords: [], Note: note } },
+            name: CHANNEL_MARKER_NAME,
+            color: 'Blue',
+            marked_range: {
+              OTIO_SCHEMA: 'TimeRange.1',
+              duration: { OTIO_SCHEMA: 'RationalTime.1', rate: 25, value: 1 },
+              start_time: { OTIO_SCHEMA: 'RationalTime.1', rate: 25, value: 0 },
+            },
+          },
+        ];
+  const doc = {
+    OTIO_SCHEMA: 'Timeline.1',
+    metadata: { Resolve_OTIO: { 'Resolve OTIO Meta Version': '1.0' } },
+    name: '',
+    tracks: { OTIO_SCHEMA: 'Stack.1', metadata: {}, name: '', source_range: null, effects: [], markers, enabled: true, children: [] },
   };
-  const lines = keys.map((k, i) => {
-    const comma = i < keys.length - 1 ? ',' : '';
-    if (opts.unterminated && k === 'RLBResp') return `\t\t\t${k} = "${all[k] ?? ''}`;
-    return `\t\t\t${k} = ${luaStr(all[k] ?? '')}${comma}`;
-  });
-  return [
-    '{',
-    '\tVersion = {',
-    '\t\t21,',
-    '\t\t1,',
-    '\t},',
-    '\tGlobal = {',
-    '\t\tConsole = {',
-    '\t\t\tWarningsAsErrors = false,',
-    '\t\t\tMaxHistory = 100,',
-    '\t\t},',
-    '\t\tResolveLuaBridge = {',
-    ...lines,
-    '\t\t},',
-    '\t\tScript = {',
-    '\t\t\tAllowAutomaticScripts = 0,',
-    '\t\t},',
-    '\t},',
-    '}',
-    '',
-  ].join('\n');
+  const text = JSON.stringify(doc);
+  // Export() atomicity is unmeasured; simulates a read that lands mid-write, not a parse edge case.
+  return opts.truncateFile ? text.slice(0, Math.floor(text.length / 2)) : text;
 }
 
-export function envelopeJson(req: ParsedRequest, session: string, r: FakeResponse): string {
+export function envelopeObj(req: ParsedRequest, session: string, r: FakeResponse): Record<string, unknown> {
   const env: Record<string, unknown> = { v: 1, id: req.id, session, op: req.op, ok: r.ok };
   if (r.ms !== undefined) env['ms'] = r.ms;
   if (r.truncated) env['truncated'] = true;
@@ -158,22 +140,20 @@ export function envelopeJson(req: ParsedRequest, session: string, r: FakeRespons
   if (r.prints !== undefined) env['prints'] = r.prints;
   env['result'] = r.result === undefined ? null : r.result;
   env['bridge'] = BRIDGE_TAG;
-  return JSON.stringify(env);
+  return env;
 }
 
 export async function startFakeBridge(opts: FakeBridgeOptions): Promise<FakeBridge> {
   const session = opts.session ?? 'fake-session-1234';
   const pid = opts.pid ?? process.pid;
   const mode = opts.mode ?? 'normal';
-  const profileDir = path.join(opts.prefsDir, opts.profile ?? 'Default');
-  await fsp.mkdir(profileDir, { recursive: true });
-  const prefsPath = path.join(profileDir, 'Fusion.prefs');
-  const requestPath = path.join(opts.stateDir, 'next.lua');
+  const channelPath = path.join(opts.stateDir, CHANNEL_FILE_NAME);
+  const requestPath = path.join(opts.stateDir, 'next.otio');
   const started = Math.floor(Date.now() / 1000);
   const seen = new Set<string>();
   const requests: ParsedRequest[] = [];
   let state: 'running' | 'stopped' | 'error' = opts.state ?? 'running';
-  let lastResp = '';
+  let lastResp: Record<string, unknown> | undefined;
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
   let busy = false;
@@ -191,91 +171,103 @@ export async function startFakeBridge(opts: FakeBridgeOptions): Promise<FakeBrid
       return { ok: true, result: { ok: true, echo: req.code }, prints: [], ms: 1 };
     });
 
-  const sessionHex = (st: string, extra: Record<string, unknown> = {}): string =>
-    hex(
-      sortedJson({
-        v: 1,
-        session,
-        pid,
-        started,
-        product: 'DaVinci Resolve',
-        version: '21.1.0.17',
-        profile: `${profileDir}/`,
-        state: st,
-        bridge: BRIDGE_TAG,
-        state_dir: opts.bridgeStateDir ?? opts.stateDir,
-        state_dir_source: 'stamp',
-        ...(st === 'error' ? { error: opts.error ?? 'fake start failure' } : {}),
-        ...extra,
-      }),
-    );
+  const sessionObj = (st: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    v: 1,
+    session,
+    pid,
+    started,
+    product: 'DaVinci Resolve',
+    version: '21.1.0.17',
+    profile: opts.profile ?? `${opts.stateDir}/FakeProfile`,
+    state: st,
+    bridge: BRIDGE_TAG,
+    state_dir: opts.bridgeStateDir ?? opts.stateDir,
+    state_dir_source: 'stamp',
+    ...(st === 'error' ? { error: opts.error ?? 'fake start failure' } : {}),
+    ...extra,
+  });
 
-  async function writeFile(values: Record<string, string>, renderOpts: { unterminated?: boolean } = {}): Promise<void> {
-    const tmp = `${prefsPath}.tmp${process.pid}`;
-    await fsp.writeFile(tmp, renderPrefs(values, renderOpts), 'utf8');
-    // Node holds Fusion.prefs open with share-delete, so the replace normally succeeds on Windows; an AV scanner does not.
-    await retryTransient(() => fsp.rename(tmp, prefsPath), { delayMs: 10 });
+  async function writeNote(note: string | undefined, renderOpts: { truncateFile?: boolean } = {}): Promise<void> {
+    const tmp = `${channelPath}.tmp${process.pid}`;
+    await fsp.writeFile(tmp, renderOtio(note, renderOpts), 'utf8');
+    // Node holds the file open with share-delete, so the replace normally succeeds on Windows; an AV scanner does not.
+    await retryTransient(() => fsp.rename(tmp, channelPath), { delayMs: 10 });
+  }
+
+  async function writeChannel(st: 'running' | 'stopped' | 'error', resp: Record<string, unknown> | undefined, extra: Record<string, unknown> = {}): Promise<void> {
+    state = st;
+    const body = `{"session":${JSON.stringify(sessionObj(st, extra))},"resp":${resp === undefined ? 'null' : JSON.stringify(resp)}}`;
+    await writeNote(hex(body));
   }
 
   const writeSession = async (st: 'running' | 'stopped' | 'error' = state, extra: Record<string, unknown> = {}): Promise<void> => {
-    state = st;
-    await writeFile({ RLBSession: sessionHex(st, extra), RLBResp: lastResp });
+    await writeChannel(st, lastResp, extra);
   };
 
-  const writeRaw = async (respValue: string, renderOpts: { unterminated?: boolean } = {}): Promise<void> => {
-    lastResp = respValue;
-    await writeFile({ RLBSession: sessionHex(state), RLBResp: respValue }, renderOpts);
+  const writeRaw = async (noteValue: string | undefined, renderOpts: { truncateFile?: boolean } = {}): Promise<void> => {
+    await writeNote(noteValue, renderOpts);
   };
 
   async function answer(req: ParsedRequest): Promise<void> {
     if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
     const r = await responder(req);
-    const body = envelopeJson(req, session, r);
-    const value = `${req.id}:${hex(body)}`;
+    const respObj = envelopeObj(req, session, r);
     switch (mode) {
       case 'garbage_hex':
-        await writeRaw(`${req.id}:zz${hex(body).slice(2)}`);
+        await writeNote(`zz${hex(JSON.stringify({ session: sessionObj(state), resp: respObj })).slice(2)}`);
         return;
       case 'garbage_json':
-        await writeRaw(`${req.id}:${hex('{"v":1,"id":')}`);
+        await writeNote(hex('{"session":'));
         return;
-      case 'wrong_id':
-        await writeRaw(`other${req.id.slice(5)}:${hex(body)}`);
+      case 'bad_envelope': {
+        // Valid hex and JSON, our id, but the envelope itself fails schema (no `ok`, no `bridge`).
+        const broken = { v: 1, id: respObj['id'], session, op: req.op };
+        lastResp = broken;
+        await writeChannel(state, broken);
+        return;
+      }
+      case 'wrong_id': {
+        const wrong = { ...respObj, id: `other${String(respObj['id']).slice(5)}` };
+        await writeChannel(state, wrong);
         await new Promise((r2) => setTimeout(r2, 40));
-        await writeRaw(value);
+        lastResp = respObj;
+        await writeChannel(state, respObj);
         return;
+      }
       case 'half_written':
-        await writeRaw(value, { unterminated: true });
+        await writeNote(hex(JSON.stringify({ session: sessionObj(state), resp: respObj })), { truncateFile: true });
         await new Promise((r2) => setTimeout(r2, 60));
-        await writeRaw(value);
+        lastResp = respObj;
+        await writeChannel(state, respObj);
         return;
       default:
         break;
     }
     if (req.op === 'stop') {
-      // One save carries the response and the stopped session record (bridge lines 470-478).
-      lastResp = value;
-      state = 'stopped';
-      await writeFile({ RLBSession: sessionHex('stopped', { stopped: Math.floor(Date.now() / 1000) }), RLBResp: value });
+      lastResp = respObj;
+      await writeChannel('stopped', respObj, { stopped: Math.floor(Date.now() / 1000) });
       stopped = true;
       return;
     }
-    await writeRaw(value);
+    lastResp = respObj;
+    await writeChannel(state, respObj);
   }
 
   async function tick(): Promise<void> {
     if (busy || stopped) return;
     busy = true;
     try {
-      let text: string;
+      let otioText: string;
       try {
-        text = await fsp.readFile(requestPath, 'utf8');
+        otioText = await fsp.readFile(requestPath, 'utf8');
       } catch {
         return;
       }
       let req: ParsedRequest;
       try {
-        req = parseRequestFile(text);
+        const noteHex = extractMarkerNoteHex(otioText, REQUEST_MARKER_NAME);
+        if (noteHex === undefined) return;
+        req = parseRequestFile(decodeHex(noteHex));
       } catch {
         return;
       }
@@ -302,7 +294,7 @@ export async function startFakeBridge(opts: FakeBridgeOptions): Promise<FakeBrid
 
   return {
     session,
-    prefsPath,
+    channelPath,
     requests,
     writeSession,
     writeRaw,

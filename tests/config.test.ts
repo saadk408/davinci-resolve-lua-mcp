@@ -13,8 +13,9 @@ test('defaults derive from HOME and the docs live under /Library', () => {
   assert.equal(c.home, HOME);
   assert.equal(c.stateDir, '/Users/tester/.davinci-resolve-lua-mcp');
   assert.equal(c.scriptsDir, '/Users/tester/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility');
-  assert.equal(c.prefsDir, '/Users/tester/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Profiles');
   assert.equal(c.docsDir, '/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting');
+  assert.equal(c.systemLutDir, '/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT');
+  assert.equal(c.userLutDir, '/Users/tester/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT');
   assert.equal(c.autoInstall, true);
   assert.equal(c.defaultTimeoutS, 30);
   assert.equal(c.maxResponseKb, 64);
@@ -31,7 +32,6 @@ test('values are read, ~ expanded, trailing slashes dropped and empty strings tr
       RLB_DEFAULT_TIMEOUT_S: '120',
       RLB_MAX_RESPONSE_KB: '192',
       RLB_LOG_LEVEL: 'DEBUG',
-      RLB_PREFS_DIR: '/p',
       RLB_DOCS_DIR: '/d',
     },
     HOME,
@@ -43,7 +43,6 @@ test('values are read, ~ expanded, trailing slashes dropped and empty strings tr
   assert.equal(c.defaultTimeoutS, 120);
   assert.equal(c.maxResponseKb, 192);
   assert.equal(c.logLevel, 'debug');
-  assert.equal(c.prefsDir, '/p');
   assert.equal(c.docsDir, '/d');
   assert.deepEqual(c.problems, []);
   assert.equal(expandHome('~', HOME, D), HOME);
@@ -108,7 +107,6 @@ test('the unfilled ${user_config.<key>} placeholders Claude Desktop 2.7032.0 pas
   const c = loadConfig(
     {
       RLB_SCRIPTS_DIR: '${user_config.scripts_dir}',
-      RLB_PREFS_DIR: ' ${user_config.prefs_dir} ',
       RLB_AUTO_INSTALL: '${user_config.auto_install_bridge}',
       RLB_DEFAULT_TIMEOUT_S: '${user_config.default_timeout_s}',
     },
@@ -116,15 +114,13 @@ test('the unfilled ${user_config.<key>} placeholders Claude Desktop 2.7032.0 pas
     D,
   );
   assert.equal(c.scriptsDir, '/Users/tester/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility');
-  assert.equal(c.prefsDir, '/Users/tester/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Profiles');
   assert.equal(c.autoInstall, true);
   assert.equal(c.defaultTimeoutS, 30);
   assert.deepEqual(c.problems, []);
   // Only a whole placeholder means unset; anything around or inside it is still validated.
-  const d = loadConfig({ RLB_SCRIPTS_DIR: '${user_config.scripts_dir}/x', RLB_PREFS_DIR: '${user_config.}' }, HOME, D);
-  assert.equal(d.problems.length, 2);
+  const d = loadConfig({ RLB_SCRIPTS_DIR: '${user_config.scripts_dir}/x' }, HOME, D);
+  assert.equal(d.problems.length, 1);
   assert.match(d.problems[0] ?? '', /RLB_SCRIPTS_DIR/);
-  assert.match(d.problems[1] ?? '', /RLB_PREFS_DIR/);
 });
 
 // Windows: Blackmagic's shipped README documents the per-user folders under
@@ -140,8 +136,9 @@ test('win32 defaults follow the shipped README and the state dir is spelled with
   assert.equal(c.home, WHOME);
   assert.equal(c.stateDir, 'C:/Users/Tester/.davinci-resolve-lua-mcp');
   assert.equal(c.scriptsDir, 'C:\\Users\\Tester\\AppData\\Roaming\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Scripts\\Utility');
-  assert.equal(c.prefsDir, 'C:\\Users\\Tester\\AppData\\Roaming\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Profiles');
   assert.equal(c.docsDir, 'C:\\ProgramData\\Blackmagic Design\\DaVinci Resolve\\Support\\Developer\\Scripting');
+  assert.equal(c.systemLutDir, 'C:\\ProgramData\\Blackmagic Design\\DaVinci Resolve\\Support\\LUT');
+  assert.equal(c.userLutDir, 'C:\\Users\\Tester\\AppData\\Roaming\\Blackmagic Design\\DaVinci Resolve\\Support\\LUT');
   assert.equal(stateDirStampProblem(c.stateDir), undefined);
   assert.equal(c.autoInstall, true);
   assert.deepEqual(c.problems, []);
@@ -150,20 +147,18 @@ test('win32 defaults follow the shipped README and the state dir is spelled with
 test('win32 without APPDATA and PROGRAMDATA falls back to their documented locations', () => {
   const c = loadConfig({}, WHOME, W);
   assert.equal(c.scriptsDir, 'C:\\Users\\Tester\\AppData\\Roaming\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Scripts\\Utility');
-  assert.equal(c.prefsDir, 'C:\\Users\\Tester\\AppData\\Roaming\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Profiles');
   assert.equal(c.docsDir, 'C:\\ProgramData\\Blackmagic Design\\DaVinci Resolve\\Support\\Developer\\Scripting');
   assert.deepEqual(c.problems, []);
 });
 
 test('win32 expands ~ and ${HOME} with either separator and slash-normalises only the state dir', () => {
   const c = loadConfig(
-    { ...WENV, RLB_STATE_DIR: '${HOME}\\rlb\\', RLB_SCRIPTS_DIR: '~/Scripts/Utility', RLB_PREFS_DIR: 'D:/prefs/', RLB_DOCS_DIR: '${HOME}/docs' },
+    { ...WENV, RLB_STATE_DIR: '${HOME}\\rlb\\', RLB_SCRIPTS_DIR: '~/Scripts/Utility', RLB_DOCS_DIR: '${HOME}/docs' },
     WHOME,
     W,
   );
   assert.equal(c.stateDir, 'C:/Users/Tester/rlb');
   assert.equal(c.scriptsDir, 'C:\\Users\\Tester\\Scripts\\Utility');
-  assert.equal(c.prefsDir, 'D:\\prefs');
   assert.equal(c.docsDir, 'C:\\Users\\Tester\\docs');
   assert.deepEqual(c.problems, []);
   assert.equal(expandHome('~\\x', WHOME, W), 'C:\\Users\\Tester\\x');

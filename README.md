@@ -1,8 +1,8 @@
 # DaVinci Resolve Lua MCP
 
-*Control the free edition of DaVinci Resolve 21.1 from Claude through a Lua script that runs inside Resolve. macOS and Windows (experimental), no Studio licence, no network.*
+*Control the free edition of DaVinci Resolve 21.1 from Claude through a Lua script that runs inside Resolve. macOS and Windows, no Studio licence, no network.*
 
-[![tests](https://github.com/saadk408/davinci-resolve-lua-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/saadk408/davinci-resolve-lua-mcp/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/saadk408/davinci-resolve-lua-mcp)](https://github.com/saadk408/davinci-resolve-lua-mcp/releases/latest) [![License: MIT](https://img.shields.io/github/license/saadk408/davinci-resolve-lua-mcp)](LICENSE) ![Platforms: macOS, Windows (experimental)](https://img.shields.io/badge/platform-macOS_%7C_Windows_%28experimental%29-lightgrey) ![DaVinci Resolve 21.1 free edition](https://img.shields.io/badge/DaVinci_Resolve-21.1_free-blue)
+[![tests](https://github.com/saadk408/davinci-resolve-lua-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/saadk408/davinci-resolve-lua-mcp/actions/workflows/tests.yml) [![Release](https://img.shields.io/github/v/release/saadk408/davinci-resolve-lua-mcp)](https://github.com/saadk408/davinci-resolve-lua-mcp/releases/latest) [![License: MIT](https://img.shields.io/github/license/saadk408/davinci-resolve-lua-mcp)](LICENSE) ![Platforms: macOS, Windows](https://img.shields.io/badge/platform-macOS_%7C_Windows-lightgrey) ![DaVinci Resolve 21.1 free edition](https://img.shields.io/badge/DaVinci_Resolve-21.1_free-blue)
 
 ![Claude Desktop describing the open project next to the same project in DaVinci Resolve 21.1 free edition](docs/images/hero-image.png)
 
@@ -16,13 +16,13 @@ DaVinci Resolve 21.1 moved Python scripting and the external scripting API to th
 - **15 purpose-built tools**: project overview, project and timeline lists, Media Pool clips, timeline items, markers, timeline and project switching, rendering with status polling, and a search over Blackmagic's shipped scripting reference.
 - **`run_lua` for everything else**: any Lua 5.1 chunk runs inside Resolve with the live `resolve` object and returns JSON, captured `print` output and errors.
 - **One `.mcpb` bundle**: install it in Claude Desktop, and the server copies its two Lua scripts into Resolve's user scripts folder on first launch.
-- **No network**: the server and the script talk through a request file and Fusion's preferences. There are no sockets, no listeners and no telemetry.
+- **No network**: the server and the script talk through a request file and a Resolve timeline exported to disk. There are no sockets, no listeners and no telemetry.
 - **Fast enough to feel interactive**: about 60 ms per call, measured end to end on a Mac.
 
 ## Requirements
 
 - macOS (Apple Silicon is the only hardware measured).
-- Windows 10 or 11, experimental. The default paths come from Blackmagic's documentation and forum reports; nothing has been measured on Windows yet. [docs/windows.md](docs/windows.md) lists what to check.
+- Windows 10 or 11. Measured on Resolve Free 21.2.2.9: `fusion:SavePrefs` is nil on this build (an upstream regression, not specific to this project), so the response channel uses a dedicated timeline exported to OTIO instead; most other paths are still documented from Blackmagic's shipped README, not independently measured. [docs/windows.md](docs/windows.md) lists what is confirmed and what to check on your build.
 - DaVinci Resolve **21.1 free edition** (build 21.1.0.17 is the one measured). Studio is not needed and not targeted. Blackmagic documents neither this Lua host nor its sandbox, so a point release can change what works.
 - Claude Desktop. It ships the Node runtime the server needs (Node 20 or newer); nothing else is installed.
 - A project open in Resolve while you use the tools.
@@ -98,10 +98,52 @@ https://github.com/user-attachments/assets/febdf2b9-8e0d-4fbf-8462-0d6ecd98c829
 | `get_render_status` | Status, completion percentage and error of one render job, plus whether Resolve is rendering | `job_id` | read-only |
 | `stop_bridge` | Asks the bridge to exit cleanly; relaunch it from `Workspace > Scripts` afterwards | none | writes |
 | `scripting_api_docs` | Searches Blackmagic's shipped scripting reference (`.pyi` signatures, README sections, CHANGELOG) with file and line; flags deprecated and unsupported calls | `query`; `limit` 1..10 (default 5) | read-only |
+| `backup_project` | Exports the open project to a timestamped `.drp` file (with stills and LUTs) in an existing output directory | `output_dir` (absolute, must exist) | writes |
+| `duplicate_timeline` | Duplicates the current timeline under a new name and reports whether the duplicate became current | `new_name`; `confirm` must be `true` | writes |
+| `create_timeline` | Creates a new, empty timeline and makes it current, optionally with a custom frame rate and/or resolution | `name`; `frame_rate`, `width`, `height` (all optional); `confirm` must be `true` | writes |
+| `get_timeline_settings` | Frame rate, resolution (edit and output) and colour science/colour space settings for the current timeline and the project, side by side | none | read-only |
+| `undo_hint` | The last `backup_project` call this session and how to restore it by hand; Resolve has no scripting undo API | none | read-only |
+| `capture_frame` | Exports the current frame as a still image, optionally seeking the timeline to a timecode first | `output_path` (absolute; parent directory must exist); `timecode` (optional) | writes |
+| `create_bin` | Finds or creates a Media Pool sub-bin by name; returns the existing one if it's already there | `name`; `parent_bin_path` (default `/`) | writes |
+| `import_media` | Imports existing files into the Media Pool under a bin path | `file_paths` (absolute, 1..50); `bin_path` (default `/`) | writes |
+| `append_clips` | Appends Media Pool clips (by unique id) to one video track of the current timeline, in order, after whatever is already there | `clips` (unique_id, optional start_frame/end_frame, 1..100); `track_index` (default 1, must exist) | writes |
+| `delete_timeline_items` | Removes one or more clips from the current timeline by unique id, searched across every video, audio and subtitle track | `unique_ids` (1..200); `ripple_delete` (default `false`); `confirm` must be `true` | destructive |
+| `trim_timeline_item` | Moves a timeline item's start and/or end to a new absolute timeline frame; extending past an adjacent item overwrites it | `unique_id`; `start_frame`, `end_frame` (at least one); `confirm` must be `true` | destructive |
+| `set_clip_properties` | Sets Transform, Crop and Opacity/CompositeEnabled/CompositeMode/Scaling properties of a timeline item, and returns the properties before and after | `unique_id`; any of `pan`, `tilt`, `zoom_x`, `zoom_y`, `rotation_angle`, crop fields, `opacity`, `composite_mode`, `scaling`, etc. (at least one) | writes |
+| `set_clip_color` | Sets or clears the colour tag of one or more timeline items, found by unique id; reports per-item changed/failed | `unique_ids` (1..200); `color` (one of the 16 clip colours, or `None` to clear) | writes |
+| `set_clips_enabled` | Enables or disables one or more timeline items, found by unique id; reports per-item changed/failed | `unique_ids` (1..200); `enabled` | writes |
+| `add_markers_batch` | Adds several markers to the current timeline in one call; a bad frame fails only that marker | `markers` (1..200, each `frame`, `color`, `name`, `note`, `duration`) | writes |
+| `find_clip` | Searches every Media Pool bin recursively for clips by filename substring or exact Start TC | `query`; `mode` `filename` (default) or `start_tc`; `limit` 1..200 (default 50) | read-only |
+| `set_timeline_format` | Changes the current timeline's frame rate and/or resolution, and returns the settings before and after | `frame_rate`, `width`, `height` (at least one); `confirm` must be `true` | writes |
+| `import_timeline_file` | Imports an `.otio` or `.fcpxml` file as a new timeline, and reports which items are linked to a Media Pool clip vs. missing one | `file_path`; `timeline_name`, `import_source_clips`, `source_clips_path` (all optional); `dry_run` (no `confirm` needed) or `confirm` must be `true` | writes |
+| `add_overlay` | Places a Media Pool clip on an existing video track at a given frame range, with a composite mode and opacity | `media_unique_id`, `track_index`, `start_frame`, `duration_frames`; `composite_mode` (default `Screen`), `opacity`; `confirm` must be `true` | writes |
+| `set_cinematic_crop` | Narrows the current timeline to a cinematic ratio: letterbox bars (`SetOutputBlanking`), or a native crop-scaled resolution | `ratio` (`2.39`, `2.35`, `2.00` or `1.85`); `mode` (`bars` or `native`); `confirm` must be `true` | writes |
+| `list_luts` | Lists LUT files found by walking Resolve's system and per-user LUT folders on disk, paginated | `query` (optional substring); `offset`; `limit` 1..200 (default 50) | read-only |
+| `apply_lut` | Sets a LUT on one grading node for one or more timeline items; an empty `lut_path` clears it | `unique_ids` (1..200); `node_index`; `lut_path` (from `list_luts`, or `""` to clear) | writes |
+| `apply_cdl` | Sets an ASC CDL correction (slope/offset/power per channel, plus saturation) on one grading node | `unique_ids` (1..200); `node_index`; `slope`, `offset`, `power` (each a 3-number tuple); `saturation` | writes |
+| `apply_look` | Applies a saved DRX grade look to one or more timeline items | `unique_ids` (1..200); `drx_path`; `grade_mode` (`none`, `source_timecode` or `start_frames`); `apply_to_all_layers`; `keyframe_mode` | writes |
+| `copy_grade` | Copies the full node graph from one reference clip onto one or more targets; one result for the whole batch | `source_unique_id`; `target_unique_ids` (1..200) | writes |
+| `manage_grade_versions` | Lists, adds, loads, deletes or renames a clip's local or remote grade versions; every response includes the version list | `unique_id`; `action` (`list`, `add`, `load`, `delete`, `rename`); `version_type` (`local` or `remote`); `version_name`, `new_name` (as the action needs) | writes |
+| `reset_grades` | Resets every node of one or more timeline items back to identity, with no undo call | `unique_ids` (1..200); `confirm` must be `true` | destructive |
+| `add_title` | Inserts a Fusion title ("Text+" or "Scroll") at an exact timecode and sets its text, font, colour and size. This is a ripple INSERT, always on video track 1 (there is no API to target another track): any clip spanning `timecode` is split in two and everything after it is pushed later | `text`; `timecode`; `style` (`Text+` or `Scroll`); `duration_s`, `font`, `color`, `size` (optional); `confirm` must be `true` | writes |
+| `add_logo` | Places a Media Pool image on an existing video track, sized and positioned by corner/margin/width percent (measured Pan/Tilt sign and Scaling=Fit render-size formula). Omitting `start_frame`/`duration_frames` spans the whole current timeline and overwrites everything already on that track | `media_unique_id`; `track_index`; `corner` (default `bottom-right`), `margin_pct`, `width_pct`, `opacity` (optional); `start_frame`, `duration_frames` (optional, both or neither); `confirm` must be `true` | writes |
+| `add_lower_third` | Builds a Fusion text title on a throwaway scratch timeline, wraps it into a reusable Media Pool compound clip, then places that non-destructively on any video track (measured to composite with real alpha transparency, unlike `add_title`). Text/font/colour/size must be set before compounding; a placed lower third cannot be re-texted, only removed and rebuilt. Omitting `start_frame`/`duration_frames` spans the whole current timeline and overwrites everything already on that track | `text`; `track_index`; `style` (`Text+` or `Scroll`); `x_pct`, `y_pct` (position via the TextPlus `Center` input, measured 0=bottom/left, 100=top/right; default text justification is left-aligned, so this is the text's left anchor, not its visual centre); `opacity`, `font`, `color`, `size` (optional); `start_frame`, `duration_frames` (optional, both or neither); `confirm` must be `true` | writes |
+| `add_intro_outro` | Places a Media Pool clip at the start and/or end of the current timeline. The outro is a plain append (like `add_overlay`, always after whatever is already on the track). The intro is a true ripple insert built by hand (no API ripple-inserts an arbitrary clip): every item on every video/audio/subtitle track is shifted later by the intro's own duration (measured by a reversible append-then-lift probe before anything is shifted), then the intro is moved into the opened gap with `TimelineItem:SetPosition` (measured safe for a long-distance move, unlike `SetStart`/`SetEnd`, which can silently overwrite content in between). Markers are not shifted | at least one of `intro`, `outro` (each `media_unique_id` + `track_index`); `confirm` must be `true` | writes |
+| `apply_fusion_template` | Imports an external Fusion composition (`.comp`) onto one timeline item (`TimelineItem:ImportFusionComp`). Measured: it activates immediately, and a second call on the same item replaces its one existing composition rather than adding another. Whether it composites over the clip's own footage or fully replaces it depends on how the file was authored (a self-contained comp with no `MediaIn` node, like the ones `add_title`/`add_lower_third` build, replaces the render entirely) — this tool cannot tell which from the path alone | `unique_id`; `comp_path`; `confirm` must be `true` | writes |
+| `add_end_card` | Builds a Fusion text title on a throwaway scratch timeline the way `add_lower_third` does, sizes it to `duration_frames` before wrapping it into a reusable Media Pool compound clip, then appends it after everything already on a video track (`MediaPool:AppendToTimeline`, no `SetStart`/`SetEnd` override afterward, so nothing existing is ever overwritten). `duration_frames` is required, unlike `add_logo`/`add_lower_third`'s optional range | `text`; `track_index`; `duration_frames`; `style` (`Text+` or `Scroll`); `x_pct`, `y_pct`, `opacity`, `font`, `color`, `size` (optional); `confirm` must be `true` | writes |
+| `make_vertical_variant` | Duplicates the current timeline (`Timeline:DuplicateTimeline`, leaving the original untouched), resizes the duplicate to a vertical resolution (default 1080x1920) with `timelineInputResMismatchBehavior="scaleToCrop"`, then sets `Scaling=Crop` on every video-track item so each clip fills the new frame by a centered crop. `Timeline:SmartReframe()` (Resolve's native subject-tracking reframe) was measured to be a clean, consistent refusal on this Free-edition install (always `false`, no job ever starts, no Transform property changes), so it is never called; `DuplicateTimeline` gives every item a brand-new `unique_id`, so the returned `items` list is meant to be followed by `set_clip_properties` calls to fine-tune any clip's Pan/Tilt/Zoom | `new_name`; `width`, `height` (optional, default 1080x1920); `confirm` must be `true` | writes |
 
-Every tool declares its access hints to the client. `delete_markers` refuses without `confirm: true`, and Claude is told to ask you first; `run_lua` takes no confirmation and is flagged destructive so the client can warn. Results are JSON with a matching `structuredContent`; the paginated tools (`list_media_pool_clips`, `get_timeline_items`) report `total`, `offset`, `limit` and `truncated`, and every failure names the next step instead of throwing.
+Every tool declares its access hints to the client. `delete_markers`, `delete_timeline_items`, `trim_timeline_item` and `reset_grades` refuse without `confirm: true`, and Claude is told to ask you first; `duplicate_timeline`, `create_timeline`, `set_timeline_format`, `import_timeline_file` (unless `dry_run` is true), `add_overlay`, `set_cinematic_crop`, `add_title`, `add_logo`, `add_lower_third`, `add_intro_outro`, `apply_fusion_template`, `add_end_card` and `make_vertical_variant` add or change permanent, visible content in the project and also refuse without `confirm: true`; `run_lua` takes no confirmation and is flagged destructive so the client can warn. `set_clip_color`, `set_clips_enabled`, `add_markers_batch`, `apply_lut`, `apply_cdl`, `apply_look`, `copy_grade` and `manage_grade_versions` have no `confirm` gate either, like `set_clip_properties`: every change overwrites the same slot and is reversible by applying something else. Results are JSON with a matching `structuredContent`; the paginated tools (`list_media_pool_clips`, `get_timeline_items`, `list_luts`) report `total`, `offset`, `limit` and `truncated`, and every failure names the next step instead of throwing.
 
 Marker colours: Blue, Cyan, Green, Yellow, Red, Pink, Purple, Fuchsia, Rose, Lavender, Sky, Mint, Lemon, Sand, Cocoa, Cream.
+
+Clip colours: Orange, Apricot, Yellow, Lime, Olive, Green, Teal, Navy, Blue, Purple, Violet, Pink, Tan, Beige, Brown, Chocolate.
+
+Composite modes (`set_clip_properties`, `add_overlay`): Normal, Add, Subtract, Multiply, Screen, Overlay, HardLight, SoftLight, Darken, Lighten, Exclusion, Hue.
+
+Scaling modes (`set_clip_properties`, used internally by `set_cinematic_crop`'s `native` mode): UseProject, Crop, Fit, Fill, Stretch.
+
+Keyframe modes (`apply_look`'s `keyframe_mode`): ALL, COLOR, SIZING.
 
 <details>
 <summary>Writing Lua for <code>run_lua</code></summary>
@@ -133,17 +175,16 @@ return { timeline = timeline:GetName(), start_timecode = timeline:GetStartTimeco
 
 ## Settings
 
-Claude Desktop shows these five settings when you install the extension. Keep the defaults for a standard Resolve installation. An empty folder field means the platform default from the [Paths](#paths) table.
+Claude Desktop shows these four settings when you install the extension. Keep the defaults for a standard Resolve installation. An empty folder field means the platform default from the [Paths](#paths) table.
 
-<img src="docs/images/claude-extension-settings.png" width="700" alt="The extension's settings page in Claude Desktop with the five settings">
+<img src="docs/images/claude-extension-settings.png" width="700" alt="The extension's settings page in Claude Desktop with the four settings">
 
 | Setting | Default | What it does |
 |---|---|---|
 | Resolve user scripts folder | platform default | Where the two Lua scripts are copied so they appear under `Workspace > Scripts`. The only Resolve folder ever written, and never created: launch Resolve once so it exists. |
 | Install the bridge scripts automatically | on | Copy (and update) `resolve_mcp_bridge.lua` and `claude_diag.lua` into the scripts folder when the server starts. Off means you copy them by hand. |
-| State directory | platform default | Where the request file, the lock and the server log live. On Windows prefer an ASCII-only path. |
+| State directory | platform default | Where the request file, the lock, the response channel file and the server log live. On Windows prefer an ASCII-only path. |
 | Default tool timeout (seconds) | 30 | How long a tool waits for the bridge before giving up, 1 to 300. `run_lua` can override it per call. |
-| Resolve Fusion prefs folder | platform default | The folder holding `<profile>/Fusion.prefs`, which the bridge answers through; the newest profile file is read. Set it only if `resolve_status` says `prefs_missing`. |
 
 ### Paths
 
@@ -151,26 +192,24 @@ Claude Desktop shows these five settings when you install the extension. Keep th
 |---|---|---|
 | Scripts folder (written) | `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility` | `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility` |
 | State directory (written) | `~/.davinci-resolve-lua-mcp` | `%USERPROFILE%\.davinci-resolve-lua-mcp` |
-| Fusion prefs folder (read) | `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Profiles` | `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Profiles` |
 | Scripting docs (read) | `/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting` | `%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting` |
 | Claude Desktop logs and extensions | `~/Library/Logs/Claude/`, `~/Library/Application Support/Claude/Claude Extensions/` | `%APPDATA%\Claude\logs\`, `%APPDATA%\Claude\Claude Extensions\` |
 
-The Windows paths are documented, not measured; the Fusion prefs folder is the least certain of them. A Microsoft Store install of Claude Desktop keeps its folders under `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\` instead.
+The Windows paths are documented, not measured, except the state directory and the response channel inside it, which a Windows contributor has measured working (see [docs/windows.md](docs/windows.md)). A Microsoft Store install of Claude Desktop keeps its folders under `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\` instead.
 
 <details>
 <summary>Environment variables (for the developer loop and tests)</summary>
 
-The settings map onto `RLB_SCRIPTS_DIR`, `RLB_AUTO_INSTALL`, `RLB_STATE_DIR`, `RLB_DEFAULT_TIMEOUT_S` and `RLB_PREFS_DIR`; the rest have no setting. A bad value falls back to its default and shows up in `resolve_status` under `config_problems`; the server never refuses to start over configuration.
+The settings map onto `RLB_SCRIPTS_DIR`, `RLB_AUTO_INSTALL`, `RLB_STATE_DIR` and `RLB_DEFAULT_TIMEOUT_S`; the rest have no setting. A bad value falls back to its default and shows up in `resolve_status` under `config_problems`; the server never refuses to start over configuration.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `RLB_SCRIPTS_DIR` | the scripts folder | Where the two Lua files go. |
 | `RLB_AUTO_INSTALL` | `true` | Self-install the two Lua files on start. |
-| `RLB_STATE_DIR` | the state directory | Holds `next.lua`, `next.lua.tmp`, `lock` and `server.log`. `~` and `${HOME}` are expanded; on Windows the server spells the path with forward slashes. |
+| `RLB_STATE_DIR` | the state directory | Holds `next.otio`, `next.otio.tmp`, `lock`, `rlb_channel.otio` (the response/session channel) and `server.log`. `~` and `${HOME}` are expanded; on Windows the server spells the path with forward slashes. |
 | `RLB_DEFAULT_TIMEOUT_S` | `30` | 1..300 seconds. |
 | `RLB_MAX_RESPONSE_KB` | `64` | Cap on a response's JSON, 1..192 KB. |
 | `RLB_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
-| `RLB_PREFS_DIR` | the Fusion prefs folder | Folder of `<profile>/Fusion.prefs` files; the newest one is read. |
 | `RLB_DOCS_DIR` | the scripting docs | Blackmagic's shipped reference, read by `scripting_api_docs`. Never written. |
 
 </details>
@@ -184,11 +223,11 @@ The settings map onto `RLB_SCRIPTS_DIR`, `RLB_AUTO_INSTALL`, `RLB_STATE_DIR`, `R
   - `permission_denied` or `error`: the operating-system message says why.
 - **`config_problems` names the state directory.** The path cannot be embedded in the bridge: it contains `]==]`, a double quote or a newline, starts with `@@`, or contains a backslash on macOS (Windows rewrites backslashes as forward slashes). Auto-install stays off until you change the State directory setting.
 - **I copied the script into `Scripts/Deliver`.** Resolve also offers that folder's scripts as selectable render start/end scripts in the Deliver page, which is not where the bridge belongs. Delete the copy and keep the script in `Scripts/Utility` only.
-- **`Fusion.prefs` is not updating.** The bridge writes preferences only when it answers a request, so first check that it is running (`resolve_status`). The newest `Fusion.prefs` under the prefs folder is the one read, whatever the profile is called; set the prefs-folder setting only if that folder is somewhere else. A save that fails while Resolve is writing the file is attempted up to five times, and a failed start save is retried once a second until it lands.
-- **`resolve_status` says `prefs_missing`.** No `Fusion.prefs` exists under the Fusion prefs folder. Launch Resolve at least once, or point the prefs-folder setting at the right folder. On Windows the default is documented but unmeasured; if your `Fusion.prefs` lives elsewhere, please report the path as [docs/windows.md](docs/windows.md) describes.
-- **A request is stuck, or a tool times out.** The bridge is busy on a long synchronous call or a modal dialog it cannot answer: wait for Resolve to finish, then retry. Requests older than 120 s are refused by the bridge and the server removes `next.lua` after a timeout, so nothing needs clearing by hand. For slow calls, raise the default timeout (up to 300 s) or pass `timeout_s` to `run_lua`.
+- **`rlb_channel.otio` is not updating.** The bridge writes the channel only when it answers a request, so first check that it is running (`resolve_status`); `channel_file` in the answer is always the path, whether or not the file exists yet. A save that fails while Resolve is busy is attempted up to five times, and a failed start save is retried once a second until it lands.
+- **`resolve_status` says `never_started`.** This is the normal state before the bridge's first successful save, not an error: the channel file does not exist yet, or exists with no session recorded. Launch (or relaunch) `Workspace > Scripts > resolve_mcp_bridge` and ask again.
+- **A request is stuck, or a tool times out.** The bridge is busy on a long synchronous call or a modal dialog it cannot answer: wait for Resolve to finish, then retry. Requests older than 120 s are refused by the bridge and the server removes `next.otio` after a timeout, so nothing needs clearing by hand. For slow calls, raise the default timeout (up to 300 s) or pass `timeout_s` to `run_lua`.
 - **`resolve_status` says `lock_held`.** Another server kept the request slot for longer than the timeout: a second Claude Desktop entry, `make smoke`, or a dev-register loop. Stop it, or change the State directory setting. Remove the `lock` file in the state directory by hand only if the pid it names is not a server.
-- **On Windows, a tool answers with `EBUSY` or `EPERM` on `next.lua`.** Windows refuses to delete or replace a file another process holds open, and the bridge re-reads the request file every 50 ms, so the server retries for about a second. A persistent error means something else keeps the file open, usually an antivirus scanner: exclude the state directory from real-time scanning.
+- **On Windows, a tool answers with `EBUSY` or `EPERM` on `next.otio`.** Windows refuses to delete or replace a file another process holds open; the server retries for about a second. A persistent error means something keeps the file open, usually an antivirus scanner: exclude the state directory from real-time scanning.
 - **On Windows, `resolve_status` says `state_dir_ascii: false`.** Resolve's Lua may not open a path with non-ASCII characters, and every request would then time out. Set the state directory to an ASCII-only path such as `C:\rlb`.
 - **Resolve was restarted mid-session.** `resolve_status` says `resolve_gone` (the recorded pid is dead) or `no_reply`. The session record survives the restart on purpose, and there is no heartbeat, so nothing restarts the bridge for you: click `Workspace > Scripts > resolve_mcp_bridge` again.
 - **The response says `truncated: true`.** The JSON exceeded the cap (64 KB by default). For `run_lua`, `result_preview` holds the start of it; a purpose-built tool over the cap answers with an error that names the cap and asks for a smaller `limit` or a different `offset`. Use `offset` and `limit` on the list tools, or return less from your Lua.
@@ -199,19 +238,24 @@ The settings map onto `RLB_SCRIPTS_DIR`, `RLB_AUTO_INSTALL`, `RLB_STATE_DIR`, `R
 <details>
 <summary>Prove that a call ran</summary>
 
-The last answer is in `Fusion.prefs`, hex-encoded. On macOS:
+The last answer is in `rlb_channel.otio` (in the state directory), hex-encoded inside the `RLBSIG` marker's `Note` field. On macOS or Windows alike, same `state_dir`:
 
 ```sh
-PREFS=~/Library/Application\ Support/Blackmagic\ Design/DaVinci\ Resolve/Fusion/Profiles/Default/Fusion.prefs
-grep -o 'RLBResp = "[^"]*"' "$PREFS" | cut -d: -f2 | tr -d '"' | xxd -r -p
+STATE=~/.davinci-resolve-lua-mcp   # or your configured state directory
+python3 -c "
+import json, sys
+doc = json.load(open('$STATE/rlb_channel.otio'))
+note = next(m['metadata']['Resolve_OTIO']['Note'] for m in doc['tracks']['markers'] if m['name'] == 'RLBSIG')
+print(bytes.fromhex(note).decode('utf-8'))
+"
 ```
 
 On Windows (PowerShell):
 
 ```powershell
-$prefs = Join-Path $env:APPDATA 'Blackmagic Design\DaVinci Resolve\Support\Fusion\Profiles\Default\Fusion.prefs'
-$hex = ([regex]::Match((Get-Content -Raw -LiteralPath $prefs), 'RLBResp = "([^"]*)"').Groups[1].Value -split ':')[1]
-$bytes = [byte[]]::new($hex.Length / 2); for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring(2 * $i, 2), 16) }
+$otio = Get-Content -Raw -LiteralPath "$env:USERPROFILE\.davinci-resolve-lua-mcp\rlb_channel.otio" | ConvertFrom-Json
+$note = ($otio.tracks.markers | Where-Object { $_.name -eq 'RLBSIG' }).metadata.Resolve_OTIO.Note
+$bytes = [byte[]]::new($note.Length / 2); for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($note.Substring(2 * $i, 2), 16) }
 [Text.Encoding]::UTF8.GetString($bytes)
 ```
 
@@ -223,16 +267,17 @@ $bytes = [byte[]]::new($hex.Length / 2); for ($i = 0; $i -lt $bytes.Length; $i++
 > Anything that can write one file on this machine can run Lua inside Resolve with your privileges. Read a `run_lua` chunk before you approve it.
 
 - The state directory is that boundary. macOS creates it with mode 0700; Windows gives it your profile folder's permissions (the server sets none of its own).
-- The last response persists hex-encoded in `Fusion.prefs` until the next one overwrites it. On the measured Mac that file has mode 0666, so any local account can read the previous answer; on Windows it sits under `%APPDATA%`, private to your account by default (unmeasured). A clean stop marks the session record `stopped` and replaces the last answer with the stop acknowledgement.
-- The extension runs with your user's privileges, inside Claude Desktop's process model, with no sandbox of its own. It writes only its state directory and the two Lua files in Resolve's user scripts folder.
-- No network: the server opens no sockets and makes no requests. Files in, preferences out.
+- The last response persists hex-encoded in `rlb_channel.otio`, inside the state directory, until the next one overwrites it, so it inherits the state directory's own permissions rather than being world-readable. A clean stop marks the session record `stopped` and replaces the last answer with the stop acknowledgement.
+- The bridge also keeps one dedicated, always-empty timeline (`RLB_channel`) in whichever Resolve project is open when it starts, purely as the thing it exports to produce that file; it never populates, renders or switches to it.
+- The extension runs with your user's privileges, inside Claude Desktop's process model, with no sandbox of its own. It writes only its state directory, the two Lua files in Resolve's user scripts folder, and that one timeline inside the open project.
+- No network: the server opens no sockets and makes no requests. Files in, a timeline export out.
 
 ## Privacy Policy
 
 The extension runs entirely on your machine and sends nothing anywhere. The full policy is [PRIVACY.md](https://github.com/saadk408/davinci-resolve-lua-mcp/blob/main/PRIVACY.md); in short:
 
 - **Collection.** It processes what Claude sends it (Lua code, marker text, names, paths) and what Resolve answers (project, timeline, clip and marker metadata, media paths). No accounts, no credentials, no telemetry, analytics or crash reporting.
-- **Use and storage.** That data lives only in the request file (one call, then deleted), the last answer in `Fusion.prefs`, the server log (ids, timings, paths and error messages; never Lua code, arguments or results) and Claude Desktop's copy of that log.
+- **Use and storage.** That data lives only in the request file (one call, then deleted), the last answer in `rlb_channel.otio`, the server log (ids, timings, paths and error messages; never Lua code, arguments or results) and Claude Desktop's copy of that log.
 - **Third-party sharing.** None by the extension. Claude Desktop sends tool inputs and results to Anthropic as part of your conversation, under Anthropic's privacy policy; GitHub serves the download.
 - **Retention.** Until the next call or bridge launch overwrites the answer, until the log passes 5 MB, and otherwise until you delete the files as described under [Uninstall](#uninstall).
 - **Contact.** Questions: [open an issue](https://github.com/saadk408/davinci-resolve-lua-mcp/issues). Security problems: the repository's Security tab, as [SECURITY.md](https://github.com/saadk408/davinci-resolve-lua-mcp/blob/main/SECURITY.md) describes.
@@ -243,7 +288,7 @@ The extension runs entirely on your machine and sends nothing anywhere. The full
 2. Delete `resolve_mcp_bridge.lua` and `claude_diag.lua` from the scripts folder (see [Paths](#paths)); from a checkout on a Mac, `make uninstall-bridge` removes exactly those two files.
 3. Delete the state directory.
 
-The `Global.ResolveLuaBridge.*` keys stay in `Fusion.prefs` (under 2 KB after a clean stop: the session record, the stop answer and eight blanked keys). Remove them from Fusion's preferences if you want the file pristine.
+The `RLB_channel` timeline the bridge created stays in whichever project it was in; delete it from the Media Pool if you want that project pristine (a clean stop does not remove it, only answers `stopped` through it).
 
 ## Development
 
@@ -287,8 +332,8 @@ Releases: pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which run
 
 Layout:
 
-- `bridge/resolve_mcp_bridge.lua`: the in-Resolve loop, one dependency-free file under 600 lines.
-- `src/`: the TypeScript server. `server.ts` holds the 15 tools, `lua.ts` every Lua snippet and the one string-escaping helper, `protocol.ts` the request slot and lock, `prefs.ts` the `Fusion.prefs` reader, `bridgeInstall.ts` the self-install.
+- `bridge/resolve_mcp_bridge.lua`: the in-Resolve loop, one dependency-free file under 630 lines.
+- `src/`: the TypeScript server. `server.ts` holds the 49 tools (`serverColor.ts` the Phase 5 color-grading ones, `serverTitles.ts` the Phase 6 Fusion-title/logo/lower-third ones, `serverBookends.ts` the Phase 6 intro/outro one, `serverFusionTemplate.ts` the Phase 6 external-Fusion-comp-import one, `serverEndCard.ts` the Phase 6 end-card one, `serverSupport.ts` the result/schema helpers they share), `lua.ts` every Lua snippet and the one string-escaping helper (`lua/color.ts` the Phase 5 snippets, `lua/titles.ts` the Phase 6 text-title snippets, `lua/logo.ts` the Phase 6 image-placement snippet, split out of `lua/titles.ts` once it grew past its own line cap, `lua/bookends.ts` the Phase 6 intro/outro ripple-shift snippet, `lua/fusionTemplate.ts` the Phase 6 external-Fusion-comp-import snippet, `lua/endCard.ts` the Phase 6 end-card snippet, `lua/reframe.ts` the Phase 4 `make_vertical_variant` snippet), `protocol.ts` the request slot and lock, `channel.ts` the `rlb_channel.otio` reader, `bridgeInstall.ts` the self-install.
 - `scripts/claude_diag.lua`: the sandbox diagnostic, also shipped in the bundle.
 - `tests/`: the Node suite; `tests/lua/`: the `fuscript` checks.
 - `docs/`: the Windows measurement checklist (`windows.md`) and the README's screenshots (`images/`).
