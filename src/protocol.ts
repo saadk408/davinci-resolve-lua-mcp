@@ -667,7 +667,8 @@ export class BridgeClient implements Bridge {
       code: opts.code,
     });
     try {
-      await writeByteDir(this.requestPath.replace(/\.lua$/, '.d'), body);
+      // Export mode (free 21.1.2+ has no loadfile): the bridge reads next.d instead of next.lua.
+      if (prefs.path.endsWith(EXPORT_FILE_NAME)) await writeByteDir(this.requestPath.replace(/\.lua$/, '.d'), body);
       await fsp.writeFile(this.tmpPath, body, 'utf8');
       // A leftover next.lua the bridge has open makes the rename-over fail on Windows for a few ms.
       await retryTransient(() => this.fs.rename(this.tmpPath, this.requestPath), { sleep: this.sleep });
@@ -748,11 +749,14 @@ export class BridgeClient implements Bridge {
   private async readText(p: string): Promise<string> {
     try {
       if (p.endsWith(EXPORT_FILE_NAME)) {
-        const buf = await fsp.readFile(p);
-        try {
-          return exportToPrefsText(buf);
-        } catch {
-          return ''; // Resolve is still writing the export; the next poll reads it whole
+        // Resolve may be mid-write: a half-written zip has no central directory yet, so read again.
+        for (let attempt = 1; ; attempt++) {
+          try {
+            return exportToPrefsText(await fsp.readFile(p));
+          } catch (err) {
+            if (attempt >= 40) throw err;
+            await this.sleep(50);
+          }
         }
       }
       return await fsp.readFile(p, 'utf8');

@@ -104,6 +104,7 @@ local bmd_stub = {
     if f then f:close(); return true end
     return false
   end,
+  direxists = function(p) local r = os.execute("test -d '" .. p .. "'"); return r == true or r == 0 end,
   wait = function(s) B.waited = B.waited + (s or 0) end,
   gettime = function() return B.clock end,
   createuuid = function() B.uuid_n = B.uuid_n + 1; return "{0000-UUID-" .. B.uuid_n .. "}" end,
@@ -385,6 +386,20 @@ q, qerr = M.load_request(RQ)
 check("empty env: no global leak", rawget(_G, "leak") == nil)
 check("empty env: no os", q ~= nil and q.o == nil, qerr)
 remove_file(RQ)
+-- next.d: the request spelled as empty files "<index>.<byte>" (hosts without loadfile)
+local RD = STATE .. "/next.d"
+local function write_byte_dir(text)
+  os.execute("rm -rf '" .. RD .. "' && mkdir -p '" .. RD .. "'")
+  for i = 1, #text do write_file(RD .. "/" .. (i - 1) .. "." .. text:byte(i), "") end
+end
+write_byte_dir("return { id = 'd1', code = [==[\tx = \"é\"]==] }")
+q, qerr = M.load_request(RD)
+check("byte dir: valid", type(q) == "table" and q.id == "d1" and q.code == '\tx = "é"', qerr)
+write_byte_dir("return { id = ")
+q, qerr = M.load_request(RD)
+check("byte dir: syntax error", q == nil and qerr ~= nil)
+check("byte dir: exists", M.req_exists(RD) and not M.req_exists(STATE .. "/nope.d"))
+os.execute("rm -rf '" .. RD .. "'")
 
 ---------------------------------------------------------------------------
 -- 11. run_chunk and make_env

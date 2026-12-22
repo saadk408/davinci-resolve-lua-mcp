@@ -18,11 +18,13 @@ const HOSTILE_CODE = [
   '',
 ].join('\n');
 
-test('the bridge loads and validates a server-written request byte for byte', NEEDS_FUSCRIPT, async () => {
+for (const slot of ['next.lua', 'next.d']) test(`the bridge loads and validates a server-written ${slot} byte for byte`, NEEDS_FUSCRIPT, async () => {
   const dirs = await makeTempDirs();
   try {
-    const request = path.join(dirs.stateDir, 'next.d');
-    await writeByteDir(request, formatRequest({ id: 'roundtrip01', session: 'sess-abc', op: 'run', ts: 1758412345, maxKb: 96, code: HOSTILE_CODE }));
+    const request = path.join(dirs.stateDir, slot);
+    const body = formatRequest({ id: 'roundtrip01', session: 'sess-abc', op: 'run', ts: 1758412345, maxKb: 96, code: HOSTILE_CODE });
+    if (slot === 'next.d') await writeByteDir(request, body);
+    else await fsp.writeFile(request, body, 'utf8');
     const bridge = path.join(repoRoot(), 'bridge', 'resolve_mcp_bridge.lua');
     const script = [
       `local M = assert(loadfile(${JSON.stringify(bridge)}))("RLB_BRIDGE_TESTING")`,

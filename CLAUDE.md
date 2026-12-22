@@ -347,6 +347,24 @@ checklist (run `claude_diag` from the Scripts menu, decode `RLBDiag` with the Po
 there); a contributor's measurement moves a line into the list above with the Resolve build it was
 measured on.
 
+### Free 21.1.2+ on macOS: export mode (measured on 21.1.2.10)
+
+- `loadfile`, `dofile`, `io`, `bmd.readfile`/`writefile`/`readdir`, `fusion:LoadPrefs`, `comp:Save`,
+  `NewComp` and `MediaPool:ExportMetadata` are nil or return false. `SavePrefs` is either nil or
+  never reaches disk. `loadstring`, `bmd.fileexists` (about 0.8 us a call) and `bmd.direxists` work.
+- `ProjectManager:ExportProject(name, path, false)` works: it appends `.drp`, creates parent
+  directories and takes 25 to 100 ms on a small project. It returns nil while a render runs and just
+  after `StartRendering`, and `AddSubFolder` is refused then too, so `export_prefs` retries for 60 s.
+- A `.drp` is a zip whose central directory lists `MediaPool/Master/NNN_<bin>/MpFolder.xml`, so bin
+  names are readable without inflating. Names longer than about 200 characters are dropped from the
+  export (`GetName` still returns them whole); quotes and colons failed. Hence 180-character chunks.
+- Opt-in: the bridge exports when `<state_dir>/out` exists and reads `next.d` when `loadfile` is nil.
+  Requests: the server writes `next.d/<index>.<byte>` empty files (tmp dir + rename) next to
+  `next.lua`; the bridge probes up to 256 names per byte. Replies: `S0000_<hex>` and
+  `R0000_<id>.<hex>` bins under a root bin `RLBOUT`, exported to `out/Default/Fusion.prefs.drp`, then
+  deleted. `exportToPrefsText` in `src/prefs.ts` rebuilds the two prefs lines, so the rest of the
+  server is unchanged. `ImportTimelineFromFile` with an EDL also carries data but took about 3.5 s.
+
 ## Lua conventions
 
 - Before writing any Lua, read the shipped docs: the `.pyi` for every signature, argument order,
