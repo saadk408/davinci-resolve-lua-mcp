@@ -310,8 +310,26 @@ end
 
 -- loadfile + call under pcall, in an empty environment: a request is `return { ... }` and
 -- needs no globals, so a tampered file cannot reach _G. Returns the table or nil, error.
+-- Hosts without loadfile (free 21.1.2+) get the request as empty files "<index>.<byte>" in next.d.
+local function read_byte_dir(dir)
+  local out = {}
+  while true do
+    local i, b = #out, 0
+    while b < 256 and not file_exists(dir .. "/" .. i .. "." .. (b + 32) % 256) do b = b + 1 end
+    if b == 256 then return table.concat(out) end
+    out[i + 1] = string.char((b + 32) % 256)
+  end
+end
+
+local function req_exists(path)
+  if path:sub(-2) == ".d" then return bmd_call("direxists", path) == true end
+  return file_exists(path)
+end
+
 local function load_request(path)
-  local okl, chunk, lerr = pcall(loadfile, path)
+  local okl, chunk, lerr
+  if path:sub(-2) == ".d" then okl, chunk, lerr = pcall(loadstring, read_byte_dir(path), "=request")
+  else okl, chunk, lerr = pcall(loadfile, path) end
   if not okl then return nil, "loadfile threw: " .. tos(chunk) end
   if type(chunk) ~= "function" then return nil, "loadfile: " .. tos(lerr) end
   if type(setfenv) == "function" then pcall(setfenv, chunk, {}) end
@@ -388,9 +406,37 @@ end
 
 local function set_pref(st, key, value)
   local F = st.fusion
+  if st.mirror then st.mirror[key] = value end
   local ok, err = pcall(function() return F:SetPrefs(PREFIX .. key, value) end)
   if not ok then return false, tos(err) end
   return true
+end
+
+-- Opt-in (<state_dir>/out exists) for hosts whose SavePrefs never reaches disk: the two keys go out
+-- as 180-char chunk bins under RLBOUT via ExportProject; the server reads the .drp listing.
+local function export_prefs(st)
+  local pm = st.resolve:GetProjectManager()
+  local proj = pm:GetCurrentProject()
+  local mp = proj:GetMediaPool()
+  local root, cur = mp:GetRootFolder(), mp:GetCurrentFolder()
+  -- A render refuses AddSubFolder and ExportProject (also just after StartRendering): retry up to 60 s.
+  for _ = 1, 240 do
+    local box = mp:AddSubFolder(root, "RLBOUT")
+    if box then
+      for kind, key in pairs({ S = "RLBSession", R = "RLBResp" }) do
+        local v = (st.mirror[key] or ""):gsub(":", ".", 1)
+        for i = 1, #v, 180 do mp:AddSubFolder(box, string.format("%s%04d_%s", kind, (i - 1) / 180, v:sub(i, i + 179))) end
+      end
+      local ok = pm:ExportProject(proj:GetName(), st.state_dir .. "/out/Default/Fusion.prefs", false)
+      mp:DeleteFolders({ box })
+      if ok then
+        if cur then mp:SetCurrentFolder(cur) end
+        return
+      end
+    end
+    wait(0.25)
+  end
+  error("ExportProject failed")
 end
 
 -- SavePrefs returns nil on success; a throw or an explicit false is a failure. Resolve may be
@@ -401,6 +447,7 @@ local function save_prefs(st)
   local last
   for attempt = 1, SAVE_RETRIES do
     local ok, ret = pcall(function() return F:SavePrefs() end)
+    if st.export then ok, ret = pcall(export_prefs, st) end   -- SavePrefs may be nil on such hosts
     if ok and ret ~= false then return true, attempt, ms_since(t0) end
     last = ok and "returned false" or tos(ret)
     wait(0.05)
@@ -495,7 +542,7 @@ end
 -- one RLBSession save. opts (tests only): resolve, fusion, state_dir, getenv.
 local function start(opts)
   opts = opts or {}
-  local st = { started = wall(), bad_until = 0, strikes = 0 }
+  local st = { started = wall(), bad_until = 0, strikes = 0, mirror = {} }
   st.resolve, st.resolve_source = opts.resolve, "opts"
   if st.resolve == nil then st.resolve, st.resolve_source = acquire_resolve() end
   st.fusion, st.fusion_source = opts.fusion, "opts"
@@ -525,8 +572,9 @@ local function start(opts)
     save_prefs(st)
     return nil, fatal
   end
-  st.req_path = st.state_dir .. "/next.lua"
-  if file_exists(st.req_path) then
+  st.req_path = st.state_dir .. (type(loadfile) == "function" and "/next.lua" or "/next.d")
+  st.export = bmd_call("direxists", st.state_dir .. "/out") == true
+  if req_exists(st.req_path) then
     local req = load_request(st.req_path)
     if type(req) == "table" and valid_id(req.id) then st.last_id = req.id
     else st.bad_until = now() + BAD_FILE_BACKOFF_S end
@@ -555,10 +603,10 @@ local function run_loop(st, max_ticks, tick)
       st.start_save.retries = (st.start_save.retries or 0) + 1
       if not st.session_saved then st.session_retry_at = now() + 1 end
     end
-    if file_exists(st.req_path) and now() >= st.bad_until then
+    if req_exists(st.req_path) and now() >= st.bad_until then
       local req, lerr = load_request(st.req_path)
       if req == nil or not valid_id(req.id) then
-        if file_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
+        if req_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
           st.bad_until = now() + BAD_FILE_BACKOFF_S
           st.last_error = lerr or "invalid request id"
         end
@@ -584,7 +632,7 @@ local M = {
   BAD_FILE_BACKOFF_S = BAD_FILE_BACKOFF_S, DIAG_KEYS = DIAG_KEYS,
   hex = hex, json = json, array_shape = array_shape, envelope_json = envelope_json, fit_response = fit_response,
   new_capture = new_capture, acquire_resolve = acquire_resolve, acquire_fusion = acquire_fusion,
-  resolve_state_dir = resolve_state_dir, load_request = load_request, valid_id = valid_id,
+  resolve_state_dir = resolve_state_dir, load_request = load_request, req_exists = req_exists, valid_id = valid_id,
   validate_request = validate_request, request_max_kb = request_max_kb, make_env = make_env,
   run_chunk = run_chunk, set_pref = set_pref, save_prefs = save_prefs, session_json = session_json,
   set_response = set_response, handle_request = handle_request, dispatch = dispatch, start = start,
