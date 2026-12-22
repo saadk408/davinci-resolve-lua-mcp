@@ -11,6 +11,8 @@ import { formatRequest, SESSION_RE, type RequestOp } from './lua.js';
 import {
   extractResp,
   extractSessionHex,
+  EXPORT_FILE_NAME,
+  exportToPrefsText,
   findPrefsFile,
   parseEnvelope,
   parseSession,
@@ -497,6 +499,7 @@ export class BridgeClient implements Bridge {
   async removeStaleRequest(): Promise<boolean> {
     if (!this.lockOwned) return false;
     let removed = false;
+    await fsp.rm(this.requestPath.replace(/\.lua$/, '.d'), { recursive: true, force: true }).catch(() => undefined);
     for (const p of [this.requestPath, this.tmpPath]) {
       try {
         await retryTransient(() => this.fs.unlink(p), { sleep: this.sleep });
@@ -664,6 +667,7 @@ export class BridgeClient implements Bridge {
       code: opts.code,
     });
     try {
+      await writeByteDir(this.requestPath.replace(/\.lua$/, '.d'), body);
       await fsp.writeFile(this.tmpPath, body, 'utf8');
       // A leftover next.lua the bridge has open makes the rename-over fail on Windows for a few ms.
       await retryTransient(() => this.fs.rename(this.tmpPath, this.requestPath), { sleep: this.sleep });
@@ -730,6 +734,7 @@ export class BridgeClient implements Bridge {
     } finally {
       // The bridge cannot delete files; a slot that stays occupied is never re-run (same id). Windows
       // may refuse the delete for a few ms while the bridge's loadfile holds the file: retried, then logged.
+      await fsp.rm(this.requestPath.replace(/\.lua$/, '.d'), { recursive: true, force: true }).catch(() => undefined);
       try {
         await retryTransient(() => this.fs.unlink(this.requestPath), { sleep: this.sleep });
       } catch (err) {
@@ -742,6 +747,14 @@ export class BridgeClient implements Bridge {
 
   private async readText(p: string): Promise<string> {
     try {
+      if (p.endsWith(EXPORT_FILE_NAME)) {
+        const buf = await fsp.readFile(p);
+        try {
+          return exportToPrefsText(buf);
+        } catch {
+          return ''; // Resolve is still writing the export; the next poll reads it whole
+        }
+      }
       return await fsp.readFile(p, 'utf8');
     } catch (err) {
       throw new BridgeError(
@@ -819,4 +832,17 @@ function kindToReason(kind: BridgeErrorKind): StatusReason {
     case 'io_error':
       return 'bridge_error';
   }
+}
+
+/** Spell `body` as empty files `<index>.<byte>` (the bridge cannot read files on Resolve 21.1.2+). */
+export async function writeByteDir(dir: string, body: string): Promise<void> {
+  const tmp = `${dir}.tmp`;
+  await fsp.rm(tmp, { recursive: true, force: true });
+  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.mkdir(tmp, { recursive: true });
+  const bytes = Buffer.from(body, 'utf8');
+  for (let i = 0; i < bytes.length; i += 256) {
+    await Promise.all([...bytes.subarray(i, i + 256)].map((b, k) => fsp.writeFile(path.join(tmp, `${i + k}.${b}`), '')));
+  }
+  await fsp.rename(tmp, dir);
 }

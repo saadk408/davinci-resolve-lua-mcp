@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
-import { decodeHex, extractResp, extractSessionHex, findPrefsFile, parseEnvelope, parseSession } from '../src/prefs.js';
+import { decodeHex, exportToPrefsText, extractResp, extractSessionHex, findPrefsFile, parseEnvelope, parseSession } from '../src/prefs.js';
 import { hex, renderPrefs } from './helpers/fakeBridge.js';
 import { makeTempDirs, sleep } from './helpers/tmp.js';
 
@@ -87,4 +87,40 @@ test('a CRLF prefs file parses like an LF one, and a CR before the closing quote
   const half = renderPrefs({ RLBResp: 'abc:7b22', RLBSession: '' }, { unterminated: true });
   assert.equal(extractResp(crlf(half)), undefined);
   assert.equal(extractResp('RLBResp = "abc:7b\r22"'), undefined);
+});
+
+function centralDirOnlyZip(names: string[]): Buffer {
+  const entries = names.map((n) => {
+    const name = Buffer.from(n, 'utf8');
+    const h = Buffer.alloc(46);
+    h.writeUInt32LE(0x02014b50, 0);
+    h.writeUInt16LE(name.length, 28);
+    return Buffer.concat([h, name]);
+  });
+  const cd = Buffer.concat(entries);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(names.length, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(0, 16);
+  return Buffer.concat([cd, end]);
+}
+
+test('exportToPrefsText rebuilds both keys from chunk bins in sequence order', () => {
+  const bin = (i: number, kind: string, seq: string, data: string) => `MediaPool/Master/004_RLBOUT/${String(i).padStart(3, '0')}_${kind}${seq}_${data}/MpFolder.xml`;
+  const text = exportToPrefsText(
+    centralDirOnlyZip([
+      'project.xml',
+      bin(2, 'R', '0001', 'cdef'),
+      bin(0, 'S', '0000', 'aabb'),
+      bin(1, 'R', '0000', 'req-1.00ab'),
+      'MediaPool/Master/000_other/001_R0000_x/MpFolder.xml',
+    ]),
+  );
+  assert.equal(extractSessionHex(text), 'aabb');
+  assert.deepEqual(extractResp(text), { id: 'req-1', hex: '00abcdef' });
+});
+
+test('exportToPrefsText throws on a half-written zip', () => {
+  assert.throws(() => exportToPrefsText(Buffer.from('PK\x03\x04partial')));
 });

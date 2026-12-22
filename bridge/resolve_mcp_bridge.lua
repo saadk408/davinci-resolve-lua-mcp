@@ -310,10 +310,32 @@ end
 
 -- loadfile + call under pcall, in an empty environment: a request is `return { ... }` and
 -- needs no globals, so a tampered file cannot reach _G. Returns the table or nil, error.
+-- Resolve 21.1.2+ has no loadfile, so the server spells the request as empty files named
+-- "<index>.<byte>" in a directory; fileexists is well under a microsecond per probe.
+local BYTE_ORDER = {}
+for c = 32, 126 do BYTE_ORDER[#BYTE_ORDER + 1] = c end
+for c = 0, 31 do BYTE_ORDER[#BYTE_ORDER + 1] = c end
+for c = 127, 255 do BYTE_ORDER[#BYTE_ORDER + 1] = c end
+
+local function dir_exists(path) return bmd_call("direxists", path) == true end
+
+local function read_byte_dir(dir)
+  local out, i = {}, 0
+  while true do
+    local found
+    for k = 1, #BYTE_ORDER do
+      if file_exists(dir .. "/" .. i .. "." .. BYTE_ORDER[k]) then found = BYTE_ORDER[k]; break end
+    end
+    if not found then return table.concat(out) end
+    out[#out + 1] = string.char(found)
+    i = i + 1
+  end
+end
+
 local function load_request(path)
-  local okl, chunk, lerr = pcall(loadfile, path)
-  if not okl then return nil, "loadfile threw: " .. tos(chunk) end
-  if type(chunk) ~= "function" then return nil, "loadfile: " .. tos(lerr) end
+  local okl, chunk, lerr = pcall(function() return loadstring(read_byte_dir(path), "=request") end)
+  if not okl then return nil, "loadstring threw: " .. tos(chunk) end
+  if type(chunk) ~= "function" then return nil, "loadstring: " .. tos(lerr) end
   if type(setfenv) == "function" then pcall(setfenv, chunk, {}) end
   local okc, req = pcall(chunk)
   if not okc then return nil, "request chunk error: " .. tos(req) end
@@ -388,9 +410,46 @@ end
 
 local function set_pref(st, key, value)
   local F = st.fusion
+  st.mirror = st.mirror or {}
+  st.mirror[key] = value
   local ok, err = pcall(function() return F:SetPrefs(PREFIX .. key, value) end)
   if not ok then return false, tos(err) end
   return true
+end
+
+-- Resolve 21.1.2+ on macOS keeps SavePrefs in memory, so the two keys also leave through
+-- ExportProject: one bin per chunk, read back by the server from the .drp file listing.
+local OUT_BIN, OUT_CHUNK = "RLBOUT", 180
+
+local function export_channel(st)
+  local m = st.mirror or {}
+  return pcall(function()
+    local pm = st.resolve:GetProjectManager()
+    local proj = pm:GetCurrentProject()
+    local mp = proj:GetMediaPool()
+    local root = mp:GetRootFolder()
+    local cur = mp:GetCurrentFolder()
+    local subs, old = root:GetSubFolderList() or {}, {}
+    for i = 1, #subs do
+      if subs[i]:GetName() == OUT_BIN then old[#old + 1] = subs[i] end
+    end
+    if #old > 0 then mp:DeleteFolders(old) end
+    local box = mp:AddSubFolder(root, OUT_BIN)
+    local function put(kind, s)
+      if type(s) ~= "string" or s == "" then return end
+      local n = 0
+      for i = 1, #s, OUT_CHUNK do
+        mp:AddSubFolder(box, kind .. string.format("%04d", n) .. "_" .. s:sub(i, i + OUT_CHUNK - 1))
+        n = n + 1
+      end
+    end
+    put("S", m.RLBSession)
+    if type(m.RLBResp) == "string" then put("R", (m.RLBResp:gsub(":", ".", 1))) end
+    local ok = pm:ExportProject(proj:GetName(), st.state_dir .. "/out/Default/Fusion.prefs", false)
+    mp:DeleteFolders({ box })
+    if cur then mp:SetCurrentFolder(cur) end
+    if not ok then error("ExportProject failed") end
+  end)
 end
 
 -- SavePrefs returns nil on success; a throw or an explicit false is a failure. Resolve may be
@@ -398,6 +457,10 @@ end
 local function save_prefs(st)
   local F = st.fusion
   local t0 = now()
+  pcall(function() return F:SavePrefs() end)
+  local eok, eerr = export_channel(st)
+  if eok then return true, 1, ms_since(t0) end
+  st.last_error = "export channel: " .. tos(eerr)
   local last
   for attempt = 1, SAVE_RETRIES do
     local ok, ret = pcall(function() return F:SavePrefs() end)
@@ -525,8 +588,8 @@ local function start(opts)
     save_prefs(st)
     return nil, fatal
   end
-  st.req_path = st.state_dir .. "/next.lua"
-  if file_exists(st.req_path) then
+  st.req_path = st.state_dir .. "/next.d"
+  if dir_exists(st.req_path) then
     local req = load_request(st.req_path)
     if type(req) == "table" and valid_id(req.id) then st.last_id = req.id
     else st.bad_until = now() + BAD_FILE_BACKOFF_S end
@@ -555,10 +618,10 @@ local function run_loop(st, max_ticks, tick)
       st.start_save.retries = (st.start_save.retries or 0) + 1
       if not st.session_saved then st.session_retry_at = now() + 1 end
     end
-    if file_exists(st.req_path) and now() >= st.bad_until then
+    if dir_exists(st.req_path) and now() >= st.bad_until then
       local req, lerr = load_request(st.req_path)
       if req == nil or not valid_id(req.id) then
-        if file_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
+        if dir_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
           st.bad_until = now() + BAD_FILE_BACKOFF_S
           st.last_error = lerr or "invalid request id"
         end

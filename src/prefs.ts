@@ -7,6 +7,8 @@ import * as path from 'node:path';
 import * as z from 'zod/v4';
 
 export const PREFS_FILE_NAME = 'Fusion.prefs';
+/** The bridge's ExportProject channel (Resolve adds the .drp extension). */
+export const EXPORT_FILE_NAME = `${PREFS_FILE_NAME}.drp`;
 
 export interface PrefsFile {
   path: string;
@@ -23,13 +25,15 @@ export async function findPrefsFile(profilesDir: string): Promise<PrefsFile | un
   }
   let best: PrefsFile | undefined;
   for (const name of names) {
-    const candidate = path.join(profilesDir, name, PREFS_FILE_NAME);
-    try {
-      const st = await fsp.stat(candidate);
-      if (!st.isFile()) continue;
-      if (!best || st.mtimeMs > best.mtimeMs) best = { path: candidate, mtimeMs: st.mtimeMs };
-    } catch {
-      // not a profile directory, or no prefs file in it
+    for (const file of [PREFS_FILE_NAME, EXPORT_FILE_NAME]) {
+      const candidate = path.join(profilesDir, name, file);
+      try {
+        const st = await fsp.stat(candidate);
+        if (!st.isFile()) continue;
+        if (!best || st.mtimeMs > best.mtimeMs) best = { path: candidate, mtimeMs: st.mtimeMs };
+      } catch {
+        // not a profile directory, or no prefs file in it
+      }
     }
   }
   return best;
@@ -133,4 +137,41 @@ export function parseSession(hex: string): Session {
   const parsed = SessionSchema.safeParse(parseJson(hex, 'RLBSession'));
   if (!parsed.success) throw new Error(`RLBSession is malformed: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`);
   return parsed.data;
+}
+
+/** Entry names from a zip's central directory; throws on a truncated or half-written file. */
+export function zipEntryNames(buf: Buffer): string[] {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('no zip end record');
+  const count = buf.readUInt16LE(eocd + 10);
+  let at = buf.readUInt32LE(eocd + 16);
+  const names: string[] = [];
+  for (let n = 0; n < count; n++) {
+    if (buf.readUInt32LE(at) !== 0x02014b50) throw new Error('bad zip central directory');
+    const nameLen = buf.readUInt16LE(at + 28);
+    names.push(buf.toString('utf8', at + 46, at + 46 + nameLen));
+    at += 46 + nameLen + buf.readUInt16LE(at + 30) + buf.readUInt16LE(at + 32);
+  }
+  return names;
+}
+
+const CHUNK_RE = /(?:^|\/)\d+_RLBOUT\/\d+_([SR])(\d{4})_([0-9A-Za-z_.-]+)\/MpFolder\.xml$/;
+
+/** Rebuild the two prefs lines from the bridge's exported chunk bins. */
+export function exportToPrefsText(buf: Buffer): string {
+  const parts: Record<string, string[]> = { S: [], R: [] };
+  for (const name of zipEntryNames(buf)) {
+    const m = CHUNK_RE.exec(name);
+    if (m) parts[m[1]!]![Number(m[2])] = m[3]!;
+  }
+  const lines: string[] = [];
+  if (parts.S!.length) lines.push(`RLBSession = "${parts.S!.join('')}"`);
+  if (parts.R!.length) lines.push(`RLBResp = "${parts.R!.join('').replace('.', ':')}"`);
+  return lines.join('\n');
 }
