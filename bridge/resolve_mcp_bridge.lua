@@ -1,12 +1,17 @@
 -- resolve_mcp_bridge v0.2.0
 -- RLB_STATE_DIR=@@RLB_STATE_DIR@@
 -- The in-Resolve half of davinci-resolve-lua-mcp (protocol v1). Launched from
--- Workspace > Scripts, it polls <state_dir>/next.lua, runs the chunk a request carries, and answers
--- through Fusion prefs (Global.ResolveLuaBridge.RLBResp = "<id>:<hex json>", one SavePrefs per
--- request; RLBSession once at start and on stop). The host facts it relies on are measured, not
--- documented by Blackmagic. It never exits the process, never deletes a file, never
--- touches prefs while idle, and has no dependencies. Loaded with the chunk argument
--- "RLB_BRIDGE_TESTING" (tests/lua, under fuscript) it returns its internals instead of looping.
+-- Workspace > Scripts, it polls for a request, runs the chunk it carries, and answers.
+--   Requests: <state_dir>/next.lua, or, where the host has no loadfile (free 21.2), the same text
+--   spelled as empty files in <state_dir>/next.d.
+--   Answers: the NAMES of files that resolve:ExportKeyboardPreset creates under <state_dir>/out
+--   (free 21.2 has no fusion:SavePrefs; layout in src/outbox.ts). When that export does not work, Fusion
+--   prefs as before: Global.ResolveLuaBridge.RLBResp = "<id>:<hex json>", one SavePrefs per request;
+--   RLBSession once at start and on stop.
+-- The host facts it relies on are measured, not documented by Blackmagic. It never exits the
+-- process, never deletes a file, never touches prefs while idle, and has no dependencies. Loaded
+-- with the chunk argument "RLB_BRIDGE_TESTING" (tests/lua, under fuscript) it returns its internals
+-- instead of looping.
 
 local MODE = ...
 
@@ -21,6 +26,7 @@ local PRINT_MAX_LINES, PRINT_MAX_BYTES, PRINT_LINE_MAX = 200, 16384, 2048
 local ERROR_MAX = 4096
 local DEPTH_MAX = 16
 local SAVE_RETRIES = 5
+local OUT_CHUNK = 150                          -- base64url characters per file name (names stay near 200 bytes)
 local BAD_FILE_BACKOFF_S = 1                   -- re-parse an unreadable request at most this often
 local DIAG_KEYS = { "RLBDiag", "RLBDiagPrev", "RLBMem", "RLBLoop",
                     "RLBProbeHex", "RLBProbeEsc", "RLBProbe64K", "RLBProbe512K" }
@@ -72,6 +78,20 @@ end
 local HEX = {}
 for i = 0, 255 do HEX[string.char(i)] = string.format("%02x", i) end
 local function hex(s) return (s:gsub(".", HEX)) end
+
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+local function b64url(s)
+  local out = {}
+  for i = 1, #s, 3 do
+    local a, b, c = s:byte(i, i + 2)
+    local n = a * 65536 + (b or 0) * 256 + (c or 0)
+    for k = 1, (c and 4) or (b and 3) or 2 do
+      local d = math.floor(n / 64 ^ (4 - k)) % 64
+      out[#out + 1] = B64:sub(d + 1, d + 1)
+    end
+  end
+  return table.concat(out)
+end
 
 local function json_string(s)
   local out = s:gsub('[%c"\\]', function(c)
@@ -308,10 +328,43 @@ end
 
 -- Requests --------------------------------------------------------------------------------------
 
+-- Hosts without loadfile (measured on free 21.2.2) get the request as empty files "<index>.<byte>" in
+-- the folder next.d, read with bmd.fileexists alone (idea: Victor Jayeoba, PR #44). Frequent bytes
+-- are tried first, so a byte costs about a dozen lookups instead of a hundred.
+local BYTE_ORDER = {}
+do
+  local seen = {}
+  local function add(b) if not seen[b] then seen[b] = true; BYTE_ORDER[#BYTE_ORDER + 1] = b end end
+  for c in (" etaonrislducmpfgh,()=.\n\"_:{}bkvyxwTPjqzISCNRFEMAL01234567895-+*/[]"):gmatch(".") do add(c:byte()) end
+  for i = 0, 255 do add((i + 32) % 256) end
+end
+
+local function read_byte_dir(dir)
+  local out = {}
+  while true do
+    local hit
+    local base = dir .. "/" .. #out .. "."
+    for i = 1, 256 do
+      if file_exists(base .. BYTE_ORDER[i]) then hit = BYTE_ORDER[i]; break end
+    end
+    if not hit then return table.concat(out) end
+    out[#out + 1] = string.char(hit)
+  end
+end
+
+local function is_byte_dir(path) return path:sub(-2) == ".d" end
+
+local function req_exists(path)
+  if is_byte_dir(path) then return bmd_call("direxists", path) == true end
+  return file_exists(path)
+end
+
 -- loadfile + call under pcall, in an empty environment: a request is `return { ... }` and
 -- needs no globals, so a tampered file cannot reach _G. Returns the table or nil, error.
 local function load_request(path)
-  local okl, chunk, lerr = pcall(loadfile, path)
+  local okl, chunk, lerr
+  if is_byte_dir(path) then okl, chunk, lerr = pcall(loadstring, read_byte_dir(path), "=request")
+  else okl, chunk, lerr = pcall(loadfile, path) end
   if not okl then return nil, "loadfile threw: " .. tos(chunk) end
   if type(chunk) ~= "function" then return nil, "loadfile: " .. tos(lerr) end
   if type(setfenv) == "function" then pcall(setfenv, chunk, {}) end
@@ -408,15 +461,51 @@ local function save_prefs(st)
   return false, SAVE_RETRIES, ms_since(t0), last
 end
 
-local function session_json(st, state, extra)
+-- File-name channel: the export creates the file, the name carries the data, the server deletes it.
+local function export_name(st, preset, name, strict)
+  local path = st.out_dir .. "/" .. name
+  for _ = 1, strict and 1 or 3 do
+    local ok, ret = pcall(function() return st.resolve:ExportKeyboardPreset(preset, path) end)
+    if file_exists(path) or (not strict and ok and ret == true) then return true end
+    if not strict then wait(0.02) end
+  end
+  return false
+end
+
+local function emit(st, kind, key, tag, text)
+  local body = b64url(text)
+  local total = math.max(1, math.ceil(#body / OUT_CHUNK))
+  for i = 1, total do
+    local name = table.concat({ kind, key, tag, total, i, body:sub((i - 1) * OUT_CHUNK + 1, i * OUT_CHUNK), "x" }, ".")
+    if not export_name(st, st.preset, name) then return false end
+  end
+  return true
+end
+
+-- The first keyboard preset that really exports into <state_dir>/out, or nil (then prefs are used).
+local function find_preset(st)
+  if not has_method(st.resolve, "ExportKeyboardPreset") then return nil end
+  local ok, list = pcall(function() return st.resolve:GetKeyboardPresetList() end)
+  if not ok or type(list) ~= "table" then return nil end
+  for i = 1, math.min(#list, 10) do
+    local p = list[i]
+    if type(p) == "table" then p = p.Name or p.name or p.PresetName end
+    -- "r.probe" parses as an incomplete answer, so the server's next request sweeps it away.
+    if type(p) == "string" and export_name(st, p, "r.probe." .. st.session:sub(1, 8) .. ".2." .. i .. ".AA.x", true) then return p end
+  end
+  return nil
+end
+
+local function session_text(st, state, extra)
   local t = {
     v = 1, session = st.session, pid = st.pid, started = st.started, product = st.product,
     version = st.version, profile = st.profile, state = state, bridge = BRIDGE,
-    state_dir = st.state_dir, state_dir_source = st.state_dir_source,
+    state_dir = st.state_dir, state_dir_source = st.state_dir_source, input = st.input,
   }
   if extra then for k, v in pairs(extra) do t[k] = v end end
-  return hex(json(t))
+  return json(t)
 end
+local function session_json(st, state, extra) return hex(session_text(st, state, extra)) end
 
 -- Sets RLBResp (no save). If SetPrefs throws, try once with a minimal error envelope.
 local function set_response(st, id, text)
@@ -470,8 +559,14 @@ local function dispatch(st, req)
     f, result = handle_request(st, req)
     text = fit_response(f, result, request_max_kb(req))
   end
-  set_response(st, req.id, text)
+  if st.preset then
+    st.last_emit_ok = emit(st, "r", req.id, st.session:sub(1, 8), text)
+    if ok and req.op == "stop" then emit(st, "s", st.session, "x", session_text(st, "stopped", { stopped = wall() })) end
+  else
+    set_response(st, req.id, text)
+  end
   if ok and req.op == "stop" then
+    if st.preset then return "stopped" end
     -- Only mark the session stopped if RLBSession is still ours (a newer loop may own it).
     local okg, cur = pcall(function() return st.fusion:GetPrefs(PREFIX .. "RLBSession") end)
     if okg and (cur == nil or cur == "" or cur == st.session_hex) then
@@ -480,7 +575,7 @@ local function dispatch(st, req)
     save_prefs(st)
     return "stopped"
   end
-  save_prefs(st)
+  if not st.preset then save_prefs(st) end
   if ok and req.op == "run" and not f.ok then
     -- Cheap health check only after a failed run: three strikes and the API is gone.
     st.strikes = call_string(st.resolve, "GetVersionString") and 0 or st.strikes + 1
@@ -525,11 +620,28 @@ local function start(opts)
     save_prefs(st)
     return nil, fatal
   end
-  st.req_path = st.state_dir .. "/next.lua"
-  if file_exists(st.req_path) then
+  local has_loadfile = type(gread("loadfile")) == "function"
+  st.input = has_loadfile and "file" or "bytes"
+  st.req_path = st.state_dir .. (has_loadfile and "/next.lua" or "/next.d")
+  if req_exists(st.req_path) then
     local req = load_request(st.req_path)
     if type(req) == "table" and valid_id(req.id) then st.last_id = req.id
     else st.bad_until = now() + BAD_FILE_BACKOFF_S end
+  end
+  st.out_dir = st.state_dir .. "/out"
+  st.preset = find_preset(st)
+  if type(gread("loadstring")) ~= "function" then
+    local err = "this Resolve version gives scripts no loadstring, so the bridge cannot run requests"
+    if st.preset then emit(st, "s", st.session, "e", session_text(st, "error", { error = err }))
+    else set_pref(st, "RLBSession", session_json(st, "error", { error = err })); save_prefs(st) end
+    return nil, err
+  end
+  if st.preset then
+    if emit(st, "s", st.session, "r", session_text(st, "running")) then
+      st.start_save, st.session_saved = { ok = true, channel = "files" }, true
+      return st
+    end
+    st.preset = nil
   end
   st.session_hex = session_json(st, "running")
   set_pref(st, "RLBSession", st.session_hex)
@@ -555,12 +667,17 @@ local function run_loop(st, max_ticks, tick)
       st.start_save.retries = (st.start_save.retries or 0) + 1
       if not st.session_saved then st.session_retry_at = now() + 1 end
     end
-    if file_exists(st.req_path) and now() >= st.bad_until then
+    if req_exists(st.req_path) and now() >= st.bad_until then
       local req, lerr = load_request(st.req_path)
       if req == nil or not valid_id(req.id) then
-        if file_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
+        if req_exists(st.req_path) then   -- still there: unreadable, not just deleted by the server
           st.bad_until = now() + BAD_FILE_BACKOFF_S
           st.last_error = lerr or "invalid request id"
+          -- Say so where resolve_status can see it, once: nobody can ask a bridge that cannot read.
+          if st.preset and not st.reported then
+            st.reported = true
+            emit(st, "s", st.session, "d", session_text(st, "running", { last_error = st.last_error }))
+          end
         end
       elseif req.id ~= st.last_id then
         st.last_id = req.id
@@ -583,8 +700,10 @@ local M = {
   ERROR_MAX = ERROR_MAX, DEPTH_MAX = DEPTH_MAX, SAVE_RETRIES = SAVE_RETRIES,
   BAD_FILE_BACKOFF_S = BAD_FILE_BACKOFF_S, DIAG_KEYS = DIAG_KEYS,
   hex = hex, json = json, array_shape = array_shape, envelope_json = envelope_json, fit_response = fit_response,
+  b64url = b64url, emit = emit, find_preset = find_preset, OUT_CHUNK = OUT_CHUNK,
   new_capture = new_capture, acquire_resolve = acquire_resolve, acquire_fusion = acquire_fusion,
   resolve_state_dir = resolve_state_dir, load_request = load_request, valid_id = valid_id,
+  read_byte_dir = read_byte_dir, req_exists = req_exists,
   validate_request = validate_request, request_max_kb = request_max_kb, make_env = make_env,
   run_chunk = run_chunk, set_pref = set_pref, save_prefs = save_prefs, session_json = session_json,
   set_response = set_response, handle_request = handle_request, dispatch = dispatch, start = start,

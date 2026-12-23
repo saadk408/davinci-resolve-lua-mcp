@@ -17,6 +17,7 @@ import {
   type Envelope,
   type Session,
 } from './prefs.js';
+import { Outbox } from './outbox.js';
 
 export const START_INSTRUCTION =
   'in Resolve open a project and run Workspace > Scripts > resolve_mcp_bridge, then retry';
@@ -98,6 +99,8 @@ export interface BridgeStatus {
   alive: boolean;
   reason?: StatusReason;
   detail?: string;
+  /** How the bridge answers: `files` (names under <state_dir>/out) or `prefs` (Fusion.prefs, Resolve 21.1). */
+  channel?: 'files' | 'prefs';
   prefs_file?: string;
   prefs_mtime?: string;
   session?: Session;
@@ -141,6 +144,8 @@ export interface BridgeClientOptions {
 
 export const REQUEST_FILE = 'next.lua';
 export const REQUEST_TMP_FILE = 'next.lua.tmp';
+/** The request spelled as empty files, for hosts whose Lua has no loadfile (free 21.2). */
+export const REQUEST_BYTE_DIR = 'next.d';
 export const LOCK_FILE = 'lock';
 export const FORCED_READ_EVERY = 20;
 /** How often a request re-tries a lock held by another live server (ms). */
@@ -233,11 +238,29 @@ function sameKey(a: PollKey | undefined, b: PollKey): boolean {
   return a !== undefined && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 
+/**
+ * Spell `body` as empty files `<index>.<byte>`, renamed into place as a whole: the bridge rebuilds it
+ * with bmd.fileexists alone (idea: Victor Jayeoba, PR #44).
+ */
+export async function writeByteDir(dir: string, body: string): Promise<void> {
+  const tmp = `${dir}.tmp`;
+  await fsp.rm(tmp, { recursive: true, force: true });
+  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.mkdir(tmp, { recursive: true, mode: 0o700 });
+  const bytes = Buffer.from(body, 'utf8');
+  for (let i = 0; i < bytes.length; i += 256) {
+    await Promise.all([...bytes.subarray(i, i + 256)].map((b, k) => fsp.writeFile(path.join(tmp, `${i + k}.${b}`), '')));
+  }
+  await fsp.rename(tmp, dir);
+}
+
 export class BridgeClient implements Bridge {
   readonly stateDir: string;
   readonly prefsDir: string;
   readonly lockPath: string;
   readonly requestPath: string;
+  readonly outbox: Outbox;
+  private readonly byteDir: string;
   private readonly tmpPath: string;
   private readonly maxResponseKb: number;
   private readonly log: Logger;
@@ -260,6 +283,8 @@ export class BridgeClient implements Bridge {
     this.prefsDir = opts.prefsDir;
     this.lockPath = path.join(opts.stateDir, LOCK_FILE);
     this.requestPath = path.join(opts.stateDir, REQUEST_FILE);
+    this.outbox = new Outbox(opts.stateDir);
+    this.byteDir = path.join(opts.stateDir, REQUEST_BYTE_DIR);
     this.tmpPath = path.join(opts.stateDir, REQUEST_TMP_FILE);
     this.maxResponseKb = opts.maxResponseKb;
     this.log = opts.logger ?? silentLogger;
@@ -497,6 +522,7 @@ export class BridgeClient implements Bridge {
   async removeStaleRequest(): Promise<boolean> {
     if (!this.lockOwned) return false;
     let removed = false;
+    await this.removeByteDir();
     for (const p of [this.requestPath, this.tmpPath]) {
       try {
         await retryTransient(() => this.fs.unlink(p), { sleep: this.sleep });
@@ -537,6 +563,24 @@ export class BridgeClient implements Bridge {
         START_INSTRUCTION,
       );
     }
+  }
+
+  /**
+   * The newest bridge session over both channels, with the prefs file when there is one. Files win a
+   * tie. No prefs file is an error only when the bridge has not reported through files either.
+   */
+  private async loadSession(): Promise<{ session: Session | undefined; channel?: 'files' | 'prefs'; prefs?: { path: string; mtimeMs: number } }> {
+    const viaFiles = await this.outbox.readSession();
+    const prefs = viaFiles ? await findPrefsFile(this.prefsDir) : await this.locatePrefs();
+    if (!prefs) return { session: viaFiles, channel: 'files' };
+    let viaPrefs: Session | undefined;
+    try {
+      viaPrefs = this.readSession(await this.readText(prefs.path));
+    } catch (err) {
+      if (!viaFiles) throw err;
+    }
+    if (viaFiles && (viaFiles.started ?? 0) >= (viaPrefs?.started ?? 0)) return { session: viaFiles, channel: 'files', prefs };
+    return { session: viaPrefs, prefs, ...(viaPrefs ? { channel: 'prefs' as const } : {}) };
   }
 
   /** Throw the BridgeError that describes why `op` cannot be sent, or return the live session. */
@@ -640,16 +684,18 @@ export class BridgeClient implements Bridge {
 
   /** The request/response exchange proper; the caller holds the lock and releases it afterwards. */
   private async exchange(op: RequestOp, opts: RequestOptions, entry: number, report: BridgeRequestReport): Promise<Envelope> {
-    const prefs = await this.locatePrefs();
-    const text = await this.readText(prefs.path);
+    await this.outbox.ensure().catch((err: unknown) => this.log.warn('cannot create the out folder', err));
     // Read fresh every time: a stale session id sent to a live bridge makes that bridge exit.
-    const session = this.requireRunning(this.readSession(text), op);
+    const loaded = await this.loadSession();
+    const session = this.requireRunning(loaded.session, op);
+    const prefsPath = loaded.prefs?.path;
+    await this.outbox.clearResponses();
 
     // Baseline before the request exists: a bridge tick plus a 1 to 6 ms save can land before a
     // baseline taken afterwards, which would hide the response until an unrelated save.
     let last: PollKey | undefined;
     try {
-      last = pollKey(await fsp.stat(prefs.path));
+      last = prefsPath === undefined ? undefined : pollKey(await fsp.stat(prefsPath));
     } catch {
       last = undefined;
     }
@@ -657,16 +703,21 @@ export class BridgeClient implements Bridge {
     const id = randomUUID().replace(/-/g, '');
     const body = formatRequest({
       id,
-      session: op === 'run' ? session.session : '*',
+      // Files name the newest loop reliably, so address it exactly: "*" could be answered by an older one.
+      session: op === 'run' || loaded.channel === 'files' ? session.session : '*',
       op,
       ts: Math.floor(this.now() / 1000),
       maxKb: this.maxResponseKb,
       code: opts.code,
     });
     try {
-      await fsp.writeFile(this.tmpPath, body, 'utf8');
-      // A leftover next.lua the bridge has open makes the rename-over fail on Windows for a few ms.
-      await retryTransient(() => this.fs.rename(this.tmpPath, this.requestPath), { sleep: this.sleep });
+      if (session.input === 'bytes') {
+        await writeByteDir(this.byteDir, body);
+      } else {
+        await fsp.writeFile(this.tmpPath, body, 'utf8');
+        // A leftover next.lua the bridge has open makes the rename-over fail on Windows for a few ms.
+        await retryTransient(() => this.fs.rename(this.tmpPath, this.requestPath), { sleep: this.sleep });
+      }
     } catch (err) {
       await fsp.unlink(this.tmpPath).catch(() => undefined);
       throw new BridgeError(
@@ -688,35 +739,39 @@ export class BridgeClient implements Bridge {
         await this.sleep(this.pollMs);
         polls += 1;
         report.polls = polls;
-        let st: fs.Stats | undefined;
+        let env: Envelope | undefined;
         try {
-          st = await fsp.stat(prefs.path);
-        } catch {
-          st = undefined; // mid-rename; try again next tick
-        }
-        const key = st ? pollKey(st) : undefined;
-        const changed = key !== undefined && !sameKey(last, key);
-        if (changed || polls % FORCED_READ_EVERY === 0) {
-          if (key) last = key;
-          const resp = extractResp(await this.readText(prefs.path));
-          if (resp && resp.id === id) {
-            let env: Envelope;
+          env = await this.outbox.takeResponse(id, session.session);
+          if (!env && prefsPath !== undefined) {
+            let st: fs.Stats | undefined;
             try {
-              env = parseEnvelope(resp.hex);
-            } catch (err) {
-              throw new BridgeError(
-                'bad_response',
-                `the bridge answered request ${id} with a body the server cannot decode (${(err as Error).message})`,
-                'retry; if it repeats, the installed bridge script and this server disagree on the protocol: restart Claude Desktop so the server reinstalls the script, then relaunch it from the Scripts menu',
-                { id },
-              );
+              st = await fsp.stat(prefsPath);
+            } catch {
+              st = undefined; // mid-rename; try again next tick
             }
-            if (env.session !== session.session && env.session !== '') {
-              this.log.warn('response session differs from the request session', { id, sent: session.session, got: env.session });
+            const key = st ? pollKey(st) : undefined;
+            const changed = key !== undefined && !sameKey(last, key);
+            if (changed || polls % FORCED_READ_EVERY === 0) {
+              if (key) last = key;
+              const resp = extractResp(await this.readText(prefsPath));
+              if (resp && resp.id === id) env = parseEnvelope(resp.hex);
             }
-            this.log.debug('response received', { id, op, ok: env.ok, ms: this.now() - started });
-            return env;
           }
+        } catch (err) {
+          if (err instanceof BridgeError) throw err;
+          throw new BridgeError(
+            'bad_response',
+            `the bridge answered request ${id} with a body the server cannot decode (${(err as Error).message})`,
+            'retry; if it repeats, the installed bridge script and this server disagree on the protocol: restart Claude Desktop so the server reinstalls the script, then relaunch it from the Scripts menu',
+            { id },
+          );
+        }
+        if (env) {
+          if (env.session !== session.session && env.session !== '') {
+            this.log.warn('response session differs from the request session', { id, sent: session.session, got: env.session });
+          }
+          this.log.debug('response received', { id, op, ok: env.ok, ms: this.now() - started });
+          return env;
         }
         if (this.now() >= deadline) {
           throw new BridgeError(
@@ -730,6 +785,7 @@ export class BridgeClient implements Bridge {
     } finally {
       // The bridge cannot delete files; a slot that stays occupied is never re-run (same id). Windows
       // may refuse the delete for a few ms while the bridge's loadfile holds the file: retried, then logged.
+      await this.removeByteDir();
       try {
         await retryTransient(() => this.fs.unlink(this.requestPath), { sleep: this.sleep });
       } catch (err) {
@@ -737,6 +793,18 @@ export class BridgeClient implements Bridge {
           this.log.warn('cannot remove the request file; the next request replaces it', { path: this.requestPath, error: (err as Error).message });
         }
       }
+    }
+  }
+
+  /** Renamed away first, so the bridge never sees a half-deleted request. */
+  private async removeByteDir(): Promise<void> {
+    const gone = `${this.byteDir}.old`;
+    try {
+      await fsp.rm(gone, { recursive: true, force: true });
+      await fsp.rename(this.byteDir, gone);
+      await fsp.rm(gone, { recursive: true, force: true });
+    } catch (err) {
+      if (errnoCode(err) !== 'ENOENT') this.log.warn('cannot remove the request folder', err);
     }
   }
 
@@ -759,12 +827,13 @@ export class BridgeClient implements Bridge {
     const out: BridgeStatus = { alive: false, lock: this.lock, state_dir: this.stateDir };
     try {
       out.lock = await this.inspectLock();
-      const prefs = await this.locatePrefs();
-      out.prefs_file = prefs.path;
-      out.prefs_mtime = new Date(prefs.mtimeMs).toISOString();
-      const text = await this.readText(prefs.path);
-      const session = this.readSession(text);
+      const { session, channel, prefs } = await this.loadSession();
+      if (prefs) {
+        out.prefs_file = prefs.path;
+        out.prefs_mtime = new Date(prefs.mtimeMs).toISOString();
+      }
       if (session) {
+        if (channel) out.channel = channel;
         out.session = session;
         if (session.pid !== undefined && session.pid > 0) out.pid_alive = this.isPidAlive(session.pid);
         if (session.state_dir !== undefined) {

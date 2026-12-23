@@ -31,7 +31,7 @@ n=$(printf '%s\n' "$clean" | grep -cE "$PATTERN")
 [ "$n" = 0 ] || bad "self-test: the forbidden-call pattern matched $n allowed sample lines"
 
 lines=$(wc -l < "$F" | tr -d ' ')
-[ "$lines" -lt 600 ] || bad "$lines lines (limit 600)"
+[ "$lines" -lt 760 ] || bad "$lines lines (limit 760)"
 
 sed -n 1p "$F" | grep -Eq '^-- resolve_mcp_bridge v[0-9]+\.[0-9]+\.[0-9]+$' || bad "line 1 is not the version header"
 [ "$(sed -n 2p "$F")" = "-- RLB_STATE_DIR=@@RLB_STATE_DIR@@" ] || bad "line 2 is not the state-dir stamp"

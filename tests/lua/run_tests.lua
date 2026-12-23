@@ -825,6 +825,126 @@ check("on-disk decodes", dresp and dresp.ok == true and dresp.result.s == 'q"\\\
 check("session line found", content:match('%f[%w]RLBSession = "%x+"') ~= nil)
 
 ---------------------------------------------------------------------------
+-- 19. Resolve 21.2 host: no SavePrefs, no loadfile; answers in file names, requests as byte files
+---------------------------------------------------------------------------
+group("file-name channel")
+eq("b64url empty", M.b64url(""), "")
+eq("b64url padding lengths", M.b64url("f") .. "|" .. M.b64url("fo") .. "|" .. M.b64url("foo"), "Zg|Zm8|Zm9v")
+eq("b64url alphabet is url safe", M.b64url("\251\255\254"), "-__-")
+
+local OUT, NEXT_D = STATE .. "/out", STATE .. "/next.d"
+local function shell(cmd) local r = os.execute(cmd); assert(r == true or r == 0, cmd) end
+local function is_dir(p) local r = os.execute("test -d '" .. p .. "'"); return r == true or r == 0 end
+local function ls(dir)
+  local h = assert(io_lib.popen("ls '" .. dir .. "'"))
+  local names = {}
+  for line in h:lines() do names[#names + 1] = line end
+  h:close()
+  return names
+end
+local B64_VALUE = {}
+for i = 1, 64 do
+  local c = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"):sub(i, i)
+  B64_VALUE[c] = i - 1
+end
+local function unb64(s)
+  local out, acc, bits = {}, 0, 0
+  for c in s:gmatch(".") do
+    acc, bits = acc * 64 + B64_VALUE[c], bits + 6
+    if bits >= 8 then
+      bits = bits - 8
+      out[#out + 1] = string.char(math.floor(acc / 2 ^ bits) % 256)
+      acc = acc % 2 ^ bits
+    end
+  end
+  return table.concat(out)
+end
+-- Joins the chunks of one message the way src/outbox.ts does; returns the text, the tag, the count.
+local function out_message(kind, key)
+  local parts, total, tag = {}, 0, nil
+  for _, name in ipairs(ls(OUT)) do
+    local k, id, t, n, i, body = name:match("^(%a)%.([%w_-]+)%.([%w-]+)%.(%d+)%.(%d+)%.([%w_-]*)%.x$")
+    if k == kind and id == key then parts[tonumber(i)], total, tag = body, tonumber(n), t end
+  end
+  if total == 0 or #parts ~= total then return nil, tag, total end
+  return unb64(table.concat(parts)), tag, total
+end
+local function write_bytes(text)
+  shell("rm -rf '" .. NEXT_D .. "' && mkdir -p '" .. NEXT_D .. "'")
+  for i = 1, #text do write_file(NEXT_D .. "/" .. (i - 1) .. "." .. text:byte(i), "") end
+end
+local function byte_request(session, id, op, code)
+  write_bytes(string.format("return { v = 1, id = %q, session = %q, op = %q, ts = %d, code = %q }",
+    id, session, op, os.time(), code or ""))
+end
+
+local exports = 0
+local fusion_212 = obj("Fusion", {
+  GetPrefs = function(_, path) return pget(path) end,
+  SetPrefs = function() error("prefs must stay untouched on the file channel") end,
+  MapPath = function() return FU.profile end,
+})
+local function resolve_212(presets)
+  return obj("Resolve", {
+    GetProductName = function() return "DaVinci Resolve" end,
+    GetVersionString = function() return "21.2.2.9" end,
+    Fusion = function() return fusion_212 end,
+    GetKeyboardPresetList = function() return list(presets) end,
+    ExportKeyboardPreset = function(_, preset, path)
+      exports = exports + 1
+      if preset ~= "DaVinci Resolve" or not is_dir((path:match("^(.*)/"))) then return false end
+      write_file(path, "keyboard preset")
+      return true
+    end,
+  })
+end
+
+local real_loadfile = rawget(_G, "loadfile")
+bmd_stub.direxists = is_dir
+rawset(_G, "loadfile", nil)
+remove_file(RQ)
+shell("rm -rf '" .. OUT .. "' '" .. NEXT_D .. "' && mkdir -p '" .. OUT .. "'")
+st = M.start({ resolve = resolve_212({ "Broken", "DaVinci Resolve" }), fusion = fusion_212, state_dir = STATE })
+eq("skips a preset that does not export", st.preset, "DaVinci Resolve")
+eq("requests come as bytes", st.input, "bytes")
+local text, tag = out_message("s", st.session)
+check("session announced as running", text ~= nil and tag == "r", tag)
+local sess212 = dkjson.decode(text or "") or {}
+check("session record", sess212.state == "running" and sess212.input == "bytes" and sess212.version == "21.2.2.9")
+
+byte_request(st.session, "b1", "run", 'return { s = "\195\169 \230\151\165", long = string.rep("z", 2000) }')
+eq("loop goes on", M.run_loop(st, 3, 0), "ticks")
+local total
+text, tag, total = out_message("r", "b1")
+local env212 = dkjson.decode(text or "") or {}
+check("answer decodes", env212.ok == true and env212.id == "b1" and env212.result.s == "\195\169 \230\151\165", env212.error)
+check("answer is chunked", total > 1 and #env212.result.long == 2000, total)
+eq("answer tag names the session", tag, st.session:sub(1, 8))
+local longest = 0
+for _, name in ipairs(ls(OUT)) do longest = math.max(longest, #name) end
+check("names stay under 255 bytes", longest > 0 and longest < 255, longest)
+
+local before = exports
+M.run_loop(st, 3, 0)
+eq("an answered request is not run twice", exports, before)
+write_bytes("return {")
+M.run_loop(st, 3, 0)
+text, tag = out_message("s", st.session)
+check("an unreadable request is reported through the session", tag == "r" or tag == "d", tag)
+check("last_error set", type(st.last_error) == "string" and #st.last_error > 0)
+B.clock = B.clock + 5
+byte_request(st.session, "b2", "stop")
+eq("stop", M.run_loop(st, 3, 0), "stopped")
+check("stop answered", (dkjson.decode(out_message("r", "b2") or "") or {}).ok == true)
+
+shell("rm -rf '" .. NEXT_D .. "'")
+rawset(_G, "loadfile", real_loadfile)
+FU.saves = 0
+st = M.start({ resolve = resolve_212({ "Broken" }), fusion = fusion_stub, state_dir = STATE })
+check("no usable preset: Fusion prefs as before", st.preset == nil and FU.saves == 1 and session_table().state == "running")
+eq("loadfile present: requests come as next.lua", st.input, "file")
+
+---------------------------------------------------------------------------
 -- Summary
 ---------------------------------------------------------------------------
 real_print("")

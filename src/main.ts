@@ -134,6 +134,8 @@ export async function main(options: MainOptions = {}): Promise<MainHandle> {
     onRequest: options.onBridgeRequest,
   });
   bridge = client;
+  // The bridge answers through files in <state_dir>/out and cannot create the folder itself.
+  await client.outbox.ensure().catch((err: unknown) => log.warn('cannot create the out folder', err));
   // The lock is taken per request, never held while idle (Claude Desktop keeps an idle era-probe
   // sibling of the server alive all session; a startup lock would sit with it). Startup hygiene
   // takes it for a moment: a request file left by an earlier server would make a bridge launched

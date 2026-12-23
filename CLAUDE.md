@@ -10,7 +10,8 @@ Windows. Free 21.1 has no Python and no external scripting, and Blackmagic's own
 Studio-only. The one door left is a Lua script launched from `Workspace > Scripts` inside Resolve:
 it receives the live `resolve` object and runs as a long-lived in-app bridge that executes Lua for
 the server. Requests are a file the bridge reads with `loadfile`; responses go back through
-`fusion:SetPrefs` + `fusion:SavePrefs()`, which the server reads from `Fusion.prefs` on disk. The
+`fusion:SetPrefs` + `fusion:SavePrefs()`, which the server reads from `Fusion.prefs` on disk. Free
+21.2 has neither call, so there both directions travel in file names (see Architecture). The
 server is TypeScript on the v2 SDK (`@modelcontextprotocol/server`), bundled by esbuild into one CJS
 file that Claude Desktop runs with its own Node. Version 0.1.0 was the first public release; 0.2.0
 added the Windows port blind (no Windows machine): every Windows fact in this file is
@@ -45,7 +46,7 @@ Not negotiable without the user's say-so.
   script executor for the session). Scripts-menu launch only.
 - The bridge never writes prefs while idle (only per request, plus one `RLBSession` at start and one
   on clean stop), never deletes files, never calls `os.exit`, never blocks longer than one request,
-  and stays one dependency-free file under 600 lines.
+  and stays one dependency-free file under 760 lines.
 - Responses are capped and list tools paginate (`offset` + `limit`): every `SavePrefs` rewrites a
   ~22 KB file that Resolve loads at startup.
 - Every tool declares `title` and `annotations` (read-only tools `readOnlyHint`; `run_lua` and
@@ -98,6 +99,19 @@ bridge/resolve_mcp_bridge.lua (Scripts-menu Lua state, holds live `resolve`)
       run needs the exact session id ("*" is for ping and stop only); a failed start save is retried once a second
 ```
 
+- The file-name channel (free 21.2: no `SavePrefs`, no `loadfile`). The bridge picks each direction at
+  start by what the host offers, and the session record says which (`input`; `channel` in
+  `resolve_status`).
+  - Answers: `resolve:ExportKeyboardPreset(preset, path)` creates a file at any path, so the text goes
+    base64url-encoded into the names of files under `<state_dir>/out`:
+    `<kind>.<key>.<tag>.<total>.<seq>.<chunk>.x` (layout in `src/outbox.ts`; 150 characters a chunk, names
+    under 255 bytes). The contents, a copy of a stock keyboard preset, are ignored. The bridge probes
+    up to ten presets at start and falls back to prefs when none exports. The server creates `out`,
+    because the bridge cannot create folders, and deletes the files once read.
+  - Requests: `next.lua` as before or, when the session says `input = "bytes"`, one empty file
+    `<index>.<byte>` per byte in `next.d` (built aside, renamed into place), which the bridge rebuilds
+    with `bmd.fileexists` and runs with `loadstring` (idea: Victor Jayeoba, PR #44).
+  - The open project is never touched: no bins, clips or metadata, and no preference is written.
 - Prefs keys sit under `Global.ResolveLuaBridge.`: `RLBResp`, `RLBSession`, and the diagnostic keys
   (`RLBDiag*`, `RLBMem`, `RLBLoop`, `RLBProbe*`) the bridge clears at start. The `RLB_*`/`RLB*` names
   and this prefix predate the project's rename and stay on purpose: installed scripts depend on them.
@@ -122,8 +136,8 @@ bridge/resolve_mcp_bridge.lua (Scripts-menu Lua state, holds live `resolve`)
   `next.lua` open (it re-reads the file every 50 ms), and never on the lock (Node-to-Node, opened with
   share-delete). `main.ts` also handles `SIGBREAK` (Windows Ctrl+Break); Claude Desktop stops the
   server by closing stdin on both platforms (Windows cannot deliver SIGTERM).
-- Layout: `src/` (ten modules; `main.ts` is the wiring, `server.ts` the tools, `lua.ts` the snippets,
-  `protocol.ts` the slot and lock, `prefs.ts` the reader, `bridgeInstall.ts` the self-install),
+- Layout: `src/` (eleven modules; `main.ts` is the wiring, `server.ts` the tools, `lua.ts` the snippets,
+  `protocol.ts` the slot and lock, `prefs.ts` and `outbox.ts` the readers, `bridgeInstall.ts` the self-install),
   `server/index.js` (built, git-ignored, shipped), `bridge/resolve_mcp_bridge.lua`, `scripts/`
   (`claude_diag.lua` ships; `gen-types.mjs`, `dev-register.mjs`, `set-version.mjs`, `smoke.mjs`,
   `release-notes.sh`, `registry-entry.mjs` are developer-only), `types/resolve_host.d.lua` +
@@ -252,7 +266,7 @@ Targets (`Makefile`; the README has the table): `test` = `test-lua` + `test-node
   which makes it return its internals instead of starting the loop; `start({resolve, fusion,
   state_dir, getenv})` injects the rest. `dkjson` and `io` come from `rawget(_G, "require")` and
   `rawget(_G, "io")` because `.luarc.json` disables `package` and `io`. Absolute paths everywhere.
-- `tests/lua/check_bridge.sh` gates: under 600 lines (four of headroom today), the two header lines,
+- `tests/lua/check_bridge.sh` gates: under 760 lines, the two header lines,
   the stamp literal, forbidden names on comment-stripped lines, and exactly one `:SetPrefs(`,
   `:SavePrefs(`, `:GetPrefs(` call site each. A new prefs call or a `debug.`/`io.` reference fails by
   design: reach `debug` through `gread`, keep prefs writes inside `set_pref`/`save_prefs`.
@@ -307,7 +321,12 @@ facts; a point release can change them.
   Resolve's pid), the script environment is `_G` (which has a metatable), and `resolve`, `fusion`,
   `fu`, `app` are userdata globals (one `FusionUI` object behind the last three). The Console is a
   different state: the menu host has its library set plus `setfenv`/`getfenv`, minus `debug`.
-- `SavePrefs` returns nil, takes single-digit milliseconds even at 512 KB and writes a new inode each
+- Free 21.2.2.9 on macOS (measured 2026-12-23): `fusion.SavePrefs`, `loadfile`, `dofile`,
+  `bmd.readfile` and `bmd.writefile` are nil; `load`, `loadstring`, `setfenv`, `SetPrefs`, `GetPrefs`,
+  `bmd.fileexists`, `bmd.direxists`, `resolve:GetKeyboardPresetList` and
+  `resolve:ExportKeyboardPreset` are functions, and the export creates its file in a folder that exists.
+  Whether 21.1 exports from a menu script has not been measured; the start probe decides.
+- `SavePrefs` (21.1) returns nil, takes single-digit milliseconds even at 512 KB and writes a new inode each
   time; keys survive Resolve's own saves, a quit and a relaunch; in-memory `SetPrefs` state is shared
   across menu-script runs. `Workspace > Scripts` lists a newly copied `.lua` without a restart.
   `Global.Script.AllowAutomaticScripts = 0` does not stop menu scripts. `Fusion.prefs` is

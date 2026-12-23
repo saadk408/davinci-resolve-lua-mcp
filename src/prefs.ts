@@ -106,6 +106,9 @@ export const SessionSchema = z.looseObject({
   bridge: z.string().optional(),
   state_dir: z.string().optional(),
   state_dir_source: z.string().optional(),
+  /** How this bridge reads requests: `file` (next.lua) or `bytes` (next.d); absent when the bridge predates the field. */
+  input: z.string().optional(),
+  last_error: z.string().optional(),
   error: z.string().optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
